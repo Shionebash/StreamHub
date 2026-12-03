@@ -81,18 +81,27 @@ enum Resolved {
 
 #[cfg(windows)]
 fn gl_proc(_: &(), name: &str) -> *mut c_void {
-    use libloading::{Library, Symbol};
+    use libloading::Library;
     use std::sync::OnceLock;
-    static LIB: OnceLock<Library> = OnceLock::new();
-    let lib = LIB.get_or_init(|| unsafe { Library::new("opengl32.dll").expect("opengl32.dll") });
-    let cname = CString::new(name).unwrap_or_default();
+    static LIB: OnceLock<Option<Library>> = OnceLock::new();
+    let Some(lib) = LIB
+        .get_or_init(|| unsafe { Library::new("opengl32.dll").ok() })
+        .as_ref()
+    else {
+        return std::ptr::null_mut();
+    };
+    let Ok(cname) = CString::new(name) else {
+        return std::ptr::null_mut();
+    };
     unsafe {
-        let wgl: Symbol<unsafe extern "system" fn(*const std::os::raw::c_char) -> *mut c_void> =
-            lib.get(b"wglGetProcAddress\0").expect("wglGetProcAddress");
-        let ptr = wgl(cname.as_ptr());
-        let address = ptr as usize;
-        if address > 3 && address != usize::MAX {
-            return ptr;
+        if let Ok(wgl) = lib.get::<unsafe extern "system" fn(*const std::os::raw::c_char) -> *mut c_void>(
+            b"wglGetProcAddress\0",
+        ) {
+            let ptr = wgl(cname.as_ptr());
+            let address = ptr as usize;
+            if address > 3 && address != usize::MAX {
+                return ptr;
+            }
         }
         lib.get::<*mut c_void>(cname.as_bytes_with_nul())
             .map(|symbol| *symbol)
@@ -115,7 +124,7 @@ struct Inner {
     // El contexto de render toma prestado el `Mpv`; se declara primero para
     // que se libere antes que el reproductor. El préstamo se borra con
     // `transmute` porque ambos viven en el mismo `Arc` y nunca se mueven.
-    render: RenderContext<'static>,
+    render: Option<RenderContext<'static>>,
     mpv: Box<Mpv>,
     fbo: Option<Fbo>,
     closed: bool,
@@ -151,6 +160,8 @@ impl EmbeddedPlayer {
         channel: &str,
         audio_only: bool,
     ) -> Result<Self, String> {
+        let initial_volume = cfg.embedded_volume.clamp(0, 100);
+        let initial_muted = cfg.embedded_muted;
         let mpv = Mpv::with_initializer(|init| {
             init.set_property("vo", "libmpv")?;
             init.set_property("hwdec", "auto-safe")?;
@@ -163,8 +174,8 @@ impl EmbeddedPlayer {
             init.set_property("demuxer-max-bytes", "32MiB")?;
             init.set_property("demuxer-max-back-bytes", "8MiB")?;
             init.set_property("cache-secs", 10.0)?;
-            init.set_property("volume", 70_i64)?;
-            init.set_property("mute", false)?;
+            init.set_property("volume", initial_volume)?;
+            init.set_property("mute", initial_muted)?;
             init.set_property("pause", false)?;
             Ok(())
         })
@@ -192,7 +203,7 @@ impl EmbeddedPlayer {
         render.set_update_callback(move || repaint.request_repaint());
 
         let player = Self(Arc::new(Mutex::new(Inner {
-            render,
+            render: Some(render),
             mpv,
             fbo: None,
             closed: false,
@@ -201,9 +212,9 @@ impl EmbeddedPlayer {
             token: token.to_string(),
             streamlink: cfg.streamlink.clone(),
             audio_only,
-            volume: 70,
+            volume: initial_volume,
             paused: false,
-            muted: false,
+            muted: initial_muted,
             phase: Phase::Resolving,
             url: None,
             rx: None,
@@ -221,6 +232,7 @@ impl EmbeddedPlayer {
         let streamlink = inner.streamlink.clone();
         let channel = inner.channel.clone();
         let quality = inner.quality.clone();
+        let audio_only = inner.audio_only;
         inner.last_poll = Instant::now();
         inner.rx = Some(spawn_resolver(
             ctx.clone(),
@@ -228,6 +240,7 @@ impl EmbeddedPlayer {
             streamlink,
             channel,
             quality,
+            audio_only,
         ));
     }
 
@@ -267,10 +280,15 @@ impl EmbeddedPlayer {
         let _ = inner.mpv.set_property("mute", false);
     }
 
-    pub fn set_video(&self, on: bool) {
+    pub fn set_video(&self, ctx: &Context, on: bool) {
         let mut inner = self.0.lock();
+        if inner.audio_only == !on {
+            return;
+        }
         inner.audio_only = !on;
         let _ = inner.mpv.set_property("vid", if on { "auto" } else { "no" });
+        drop(inner);
+        self.resolve(ctx);
     }
 
     pub fn set_quality(&self, ctx: &Context, quality: &str) {
@@ -434,7 +452,10 @@ impl EmbeddedPlayer {
                         );
                         let fb = match gl.create_framebuffer() {
                             Ok(fb) => fb,
-                            Err(_) => return,
+                            Err(_) => {
+                                gl.delete_texture(tex);
+                                return;
+                            }
                         };
                         gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fb));
                         gl.framebuffer_texture_2d(
@@ -456,10 +477,11 @@ impl EmbeddedPlayer {
                     let Some(fbo) = inner.fbo.as_ref() else {
                         return;
                     };
+                    let Some(render) = inner.render.as_ref() else {
+                        return;
+                    };
 
-                    let _ = inner
-                        .render
-                        .render::<()>(fbo.fb.0.get() as i32, width, height, true);
+                    let _ = render.render::<()>(fbo.fb.0.get() as i32, width, height, true);
 
                     gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(fbo.fb));
                     gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, previous_fb);
@@ -486,10 +508,11 @@ impl EmbeddedPlayer {
         self.0.lock().closed = true;
     }
 
-    /// Libera la textura y el framebuffer con el contexto GL todavía activo.
+    /// Libera el contexto OpenGL de libmpv, la textura y el framebuffer mientras GL sigue activo.
     pub fn destroy(&self, gl: &glow::Context) {
         let mut inner = self.0.lock();
         inner.closed = true;
+        drop(inner.render.take());
         if let Some(fbo) = inner.fbo.take() {
             unsafe {
                 gl.delete_framebuffer(fbo.fb);
@@ -505,6 +528,7 @@ fn spawn_resolver(
     streamlink: String,
     channel: String,
     quality: String,
+    audio_only: bool,
 ) -> mpsc::Receiver<Resolved> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -518,12 +542,17 @@ fn spawn_resolver(
                 Err(err) => return Resolved::Err(format!("{err:#}")),
             };
             let source = format!("twitch.tv/{channel}");
-            let mut qualities = vec![quality.clone()];
-            for fallback in ["best", "720p60", "720p", "480p", "360p", "worst"] {
-                if !qualities.iter().any(|value| value == fallback) {
-                    qualities.push(fallback.to_string());
+            let qualities: Vec<String> = if audio_only {
+                vec!["audio_only".to_string(), "worst".to_string()]
+            } else {
+                let mut list = vec![quality.clone()];
+                for fallback in ["best", "720p60", "720p", "480p", "360p", "worst"] {
+                    if !list.iter().any(|value| value == fallback) {
+                        list.push(fallback.to_string());
+                    }
                 }
-            }
+                list
+            };
             let refs: Vec<&str> = qualities.iter().map(|value| value.as_str()).collect();
             match player::get_hls_url(&streamlink, &token, &source, &refs) {
                 Ok((url, _)) => Resolved::Url(url),

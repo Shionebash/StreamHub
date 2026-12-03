@@ -58,6 +58,9 @@ pub enum Icon {
     Close,
     ChevronLeft,
     ChevronRight,
+    Maximize,
+    Minimize,
+    Send,
 }
 
 // ---------------------------------------------------------------------------
@@ -108,6 +111,9 @@ fn lucide_name(icon: Icon) -> &'static str {
         Icon::Close => "x",
         Icon::ChevronLeft => "chevron-left",
         Icon::ChevronRight => "chevron-right",
+        Icon::Maximize => "maximize-2",
+        Icon::Minimize => "minimize-2",
+        Icon::Send => "send",
     }
 }
 

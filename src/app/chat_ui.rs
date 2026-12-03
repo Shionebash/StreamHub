@@ -70,24 +70,29 @@ impl StreamHubApp {
             .exact_size(width)
             .frame(
                 egui::Frame::NONE
-                    .fill(theme::chat_bg(&p))
-                    .inner_margin(egui::Margin::symmetric(12, 10)),
+                    .fill(egui::Color32::TRANSPARENT)
+                    .inner_margin(egui::Margin {
+                        left: 4,
+                        right: 16,
+                        top: 4,
+                        bottom: 14,
+                    }),
             )
             .show(ui, |ui| {
                 if panel_alpha < 0.99 {
                     ui.set_opacity(panel_alpha);
                 }
-                self.chat_panel_body(ui, ctx);
+                egui::Frame::NONE
+                    .fill(theme::chat_bg(&p))
+                    .stroke(egui::Stroke::new(1.0, p.border))
+                    .corner_radius(egui::CornerRadius::same(16))
+                    .inner_margin(egui::Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.set_min_height(ui.available_height());
+                        self.chat_panel_body(ui, ctx);
+                    });
             });
-        // Subtle left border separating chat from main canvas.
         let panel_rect = response.response.rect;
-        ui.painter().line_segment(
-            [
-                egui::pos2(panel_rect.left(), panel_rect.top()),
-                egui::pos2(panel_rect.left(), panel_rect.bottom()),
-            ],
-            egui::Stroke::new(1.0, p.border),
-        );
         self.chat_drag_handle(ui, panel_rect);
     }
 
@@ -132,11 +137,6 @@ impl StreamHubApp {
         self.chat_panel_rect = Some(ui.max_rect());
         self.load_seven_global();
         self.load_seven_mine();
-        // Escape cierra los paneles flotantes.
-        if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
-            self.emote_picker = false;
-            self.chat_settings_open = false;
-        }
 
         if self.chat_channels.is_empty() {
             self.chat_empty_state(ui, ctx);
@@ -1397,6 +1397,36 @@ impl StreamHubApp {
             }
         }
 
+        // Floating +50 gold chest pill above the chat input when a chest is claimable.
+        if let Some(ch) = self.chat_channel.clone() {
+            if let Some(chest) = self
+                .mining_chests
+                .iter()
+                .find(|c| c.channel.eq_ignore_ascii_case(&ch))
+                .cloned()
+            {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let pill = egui::Button::new(
+                        egui::RichText::new(format!("+{}", chest.points))
+                            .size(12.0)
+                            .strong()
+                            .color(theme::readable_on(p.gold)),
+                    )
+                    .fill(p.gold)
+                    .corner_radius(egui::CornerRadius::same(14))
+                    .min_size(egui::vec2(64.0, 26.0));
+                    if ui
+                        .add(pill)
+                        .on_hover_text("Reclamar cofre de puntos del canal")
+                        .clicked()
+                    {
+                        let _ = self.mining_tx.send(crate::mining::Command::Claim(chest));
+                    }
+                });
+                ui.add_space(4.0);
+            }
+        }
+
         let focused_now = ui.memory(|memory| memory.has_focus(id));
         let mut trigger_send = false;
         let capsule = egui::Frame::NONE
@@ -1405,11 +1435,30 @@ impl StreamHubApp {
                 1.0,
                 if focused_now { p.accent } else { p.border2 },
             ))
-            .corner_radius(egui::CornerRadius::same(20))
-            .inner_margin(egui::Margin::symmetric(8, 4))
+            .corner_radius(egui::CornerRadius::same(22))
+            .inner_margin(egui::Margin::symmetric(10, 5))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
+                    let input_width = (ui.available_width() - 68.0).max(60.0);
+                    let response = ui.add_sized(
+                        [input_width, 24.0],
+                        egui::TextEdit::singleline(&mut self.chat_input)
+                            .id(id)
+                            .frame(egui::Frame::NONE)
+                            .hint_text("Enviar un mensaje...")
+                            .font(egui::FontId::new(
+                                self.cfg.chat_font.clamp(10.0, 18.0),
+                                egui::FontFamily::Proportional,
+                            )),
+                    );
+                    if self.chat_focus_input {
+                        response.request_focus();
+                        self.chat_focus_input = false;
+                    }
+                    let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    let send_by_key = enter && (focused || response.lost_focus());
+
                     let (emote_rect, emote_res) =
                         ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::click());
                     let emote_hover = emote_res.hovered();
@@ -1443,25 +1492,6 @@ impl StreamHubApp {
                         }
                     }
 
-                    let input_width = (ui.available_width() - 36.0).max(60.0);
-                    let response = ui.add_sized(
-                        [input_width, 24.0],
-                        egui::TextEdit::singleline(&mut self.chat_input)
-                            .id(id)
-                            .frame(egui::Frame::NONE)
-                            .hint_text("Envía un mensaje o /help...")
-                            .font(egui::FontId::new(
-                                self.cfg.chat_font.clamp(10.0, 18.0),
-                                egui::FontFamily::Proportional,
-                            )),
-                    );
-                    if self.chat_focus_input {
-                        response.request_focus();
-                        self.chat_focus_input = false;
-                    }
-                    let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
-                    let send_by_key = enter && (focused || response.lost_focus());
-
                     let (send_rect, send_res) =
                         ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
                     let send_hover = send_res.hovered();
@@ -1472,8 +1502,8 @@ impl StreamHubApp {
                     );
                     icons::paint(
                         ui.painter(),
-                        send_rect.shrink(8.0),
-                        Icon::Play,
+                        send_rect.shrink(7.5),
+                        Icon::Send,
                         p.on_accent,
                         p.accent,
                     );
@@ -1824,16 +1854,25 @@ impl StreamHubApp {
 
                         // Auto-earning status line
                         ui.horizontal(|ui| {
+                            let fallback_mode = self.mining_auth_error.is_some()
+                                || self.mining_pubsub_unavailable;
                             let (dot, msg) = if watching && self.mining_running {
                                 (
                                     p.green,
-                                    if watch_ticks > 0 {
-                                        format!("Recibiendo puntos automáticamente ({watch_ticks} min)")
+                                    if self.mining_connected {
+                                        if watch_ticks > 0 {
+                                            format!("Tiempo real activo ({watch_ticks} min)")
+                                        } else {
+                                            "Tiempo real activo (cofres y drops al instante)"
+                                                .to_string()
+                                        }
+                                    } else if watch_ticks > 0 {
+                                        format!("Recibiendo puntos ({watch_ticks} min · respaldo 90s)")
                                     } else {
                                         "Recibiendo puntos automáticamente".to_string()
                                     },
                                 )
-                            } else if self.mining_connected {
+                            } else if self.mining_connected || fallback_mode {
                                 (
                                     p.muted,
                                     "Reproduce el directo para sumar puntos por visualización"

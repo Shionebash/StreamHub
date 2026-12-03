@@ -123,24 +123,24 @@ pub fn palette(theme: Theme, accent: Color32) -> Palette {
     let on_accent = readable_on(accent);
     let alpha = |value: u8, alpha: u8| Color32::from_rgba_unmultiplied(value, value, value, alpha);
     match theme {
-        // Opción A — Cozy Pastel Café (oscuro cálido cacao-lavanda)
+        // Cozy Lounge — cálido cacao-lavanda
         Theme::CozyDark => Palette {
-            bg: Color32::from_rgb(26, 22, 32),
-            surface: Color32::from_rgb(37, 31, 46),
-            surface2: Color32::from_rgb(47, 39, 59),
-            surface3: Color32::from_rgb(59, 49, 73),
-            border: Color32::from_rgba_unmultiplied(255, 210, 230, 22),
-            border2: Color32::from_rgba_unmultiplied(255, 210, 230, 44),
-            text: Color32::from_rgb(248, 240, 246),
-            muted: Color32::from_rgb(186, 168, 188),
-            dim: Color32::from_rgb(130, 114, 138),
+            bg: Color32::from_rgb(23, 19, 30),
+            surface: Color32::from_rgb(34, 28, 43),
+            surface2: Color32::from_rgb(45, 37, 56),
+            surface3: Color32::from_rgb(57, 47, 71),
+            border: Color32::from_rgba_unmultiplied(255, 214, 232, 24),
+            border2: Color32::from_rgba_unmultiplied(255, 214, 232, 48),
+            text: Color32::from_rgb(248, 241, 247),
+            muted: Color32::from_rgb(188, 171, 192),
+            dim: Color32::from_rgb(138, 122, 146),
             accent,
             accent_weak: Color32::from_rgba_unmultiplied(r, g, b, 34),
-            accent_mid: Color32::from_rgba_unmultiplied(r, g, b, 64),
+            accent_mid: Color32::from_rgba_unmultiplied(r, g, b, 68),
             on_accent,
             green: Color32::from_rgb(124, 232, 196),
             red: Color32::from_rgb(255, 122, 158),
-            gold: Color32::from_rgb(255, 224, 138),
+            gold: Color32::from_rgb(255, 209, 102),
             blue: Color32::from_rgb(156, 200, 255),
         },
         // Opción A — Cozy Milk (claro leche tibia y pétalos)
@@ -388,9 +388,9 @@ pub fn quad(
     painter.add(mesh);
 }
 
-/// Fondo del panel de chat, ligeramente distinto de las tarjetas.
+/// Fondo del panel de chat: usa la superficie de tarjeta Cozy Lounge.
 pub fn chat_bg(p: &Palette) -> Color32 {
-    lerp_color(p.surface, p.bg, 0.32)
+    p.surface
 }
 
 /// Texto legible sobre un color de acento (luminancia WCAG, como la web).

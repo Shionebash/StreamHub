@@ -187,6 +187,7 @@ enum RowKind {
 enum FollowFilter {
     All,
     Live,
+    Favorites,
     Offline,
 }
 
@@ -269,6 +270,8 @@ pub struct StreamHubApp {
     logo: Option<egui::TextureHandle>,
     images: ImageCache,
     global_search: String,
+    quick_search_open: bool,
+    quick_search_focus: bool,
 
     tx: Sender<Event>,
     rx: Receiver<Event>,
@@ -283,6 +286,7 @@ pub struct StreamHubApp {
 
     update_state: UpdateState,
     pending_auto_update: Option<updater::ReleaseInfo>,
+    last_update_check: Instant,
 
     pending_live_refresh: bool,
     last_live_refresh: Instant,
@@ -401,10 +405,13 @@ pub struct StreamHubApp {
     mining_chests: Vec<mining::Chest>,
     mining_drops: HashMap<String, (u64, u64)>,
     mining_log: Vec<String>,
+    mining_token: Option<String>,
     mining_connected: bool,
+    mining_pubsub_unavailable: bool,
     mining_auth_error: Option<String>,
     mining_running: bool,
     mining_stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+    device_auth: Option<DeviceAuthUi>,
     /// Popup de recompensas de puntos del canal abierto en el chat.
     points_popup_open: bool,
     /// ID de la recompensa seleccionada cuando requiere texto del usuario.
@@ -413,6 +420,14 @@ pub struct StreamHubApp {
     points_reward_input: String,
     /// Evita envíos duplicados mientras un canje está en curso.
     points_redeeming: bool,
+}
+
+/// Active Twitch Android TV Device Code Flow login state.
+struct DeviceAuthUi {
+    rx: Receiver<gql::DeviceAuthEvent>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    prompt: Option<gql::DeviceFlowPrompt>,
+    error: Option<String>,
 }
 
 /// Pestañas del panel lateral derecho.
@@ -574,6 +589,8 @@ impl StreamHubApp {
             logo,
             images: ImageCache::new(),
             global_search: String::new(),
+            quick_search_open: false,
+            quick_search_focus: false,
             tx,
             rx,
             busy_live: false,
@@ -585,6 +602,7 @@ impl StreamHubApp {
             busy_explore: false,
             update_state: UpdateState::Idle,
             pending_auto_update: None,
+            last_update_check: Instant::now(),
             pending_live_refresh: true,
             last_live_refresh: Instant::now(),
             chat_tx,
@@ -659,10 +677,13 @@ impl StreamHubApp {
             mining_chests: Vec::new(),
             mining_drops: HashMap::new(),
             mining_log: Vec::new(),
+            mining_token: config::load_mining_token(),
             mining_connected: false,
+            mining_pubsub_unavailable: false,
             mining_auth_error: None,
             mining_running: false,
             mining_stop: None,
+            device_auth: None,
             points_popup_open: false,
             points_selected_reward: None,
             points_reward_input: String::new(),
@@ -673,8 +694,10 @@ impl StreamHubApp {
         // automáticamente en cuanto hay credenciales.
         let _ = (&chat_commands, &mining_commands);
 
-        if app.has_creds() {
+        if app.has_mining_creds() {
             app.ensure_mining_started();
+        }
+        if app.has_creds() {
             app.spawn_followed(&cc.egui_ctx);
             if !app.queue.is_empty() || !app.cfg.favorites.is_empty() {
                 app.spawn_live(&cc.egui_ctx);
@@ -1108,9 +1131,14 @@ impl StreamHubApp {
 
     /// Cierra el reproductor integrado y libera su textura OpenGL.
     fn stop_embedded(&mut self) {
+        let gl = self.gl.clone();
+        self.stop_embedded_with_gl(gl.as_deref());
+    }
+
+    fn stop_embedded_with_gl(&mut self, gl: Option<&eframe::glow::Context>) {
         if let Some(player) = self.embedded.take() {
             player.close();
-            if let Some(gl) = &self.gl {
+            if let Some(gl) = gl.or(self.gl.as_deref()) {
                 player.destroy(gl);
             }
         }
@@ -1208,8 +1236,14 @@ impl StreamHubApp {
     }
 
     fn shutdown(&mut self) {
-        self.stop_embedded();
+        self.shutdown_with_gl(None);
+    }
+
+    fn shutdown_with_gl(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.stop_embedded_with_gl(gl);
+        self.stop_chat_thread();
         self.stop_mining_internal();
+        self.cancel_device_auth();
         for (_, stop) in self.sevent_stops.drain() {
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
         }
@@ -1431,6 +1465,7 @@ impl StreamHubApp {
             return;
         }
         self.update_state = UpdateState::Checking;
+        self.last_update_check = Instant::now();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -1768,7 +1803,9 @@ impl StreamHubApp {
                 }
                 Ok(updater::UpdateCheck::Available(release)) => {
                     let version = release.version_label.clone();
-                    let can_auto = self.cfg.auto_update && release.download_url.is_some();
+                    let can_auto = self.cfg.auto_update
+                        && release.download_url.is_some()
+                        && self.running.is_empty();
                     self.update_state = UpdateState::Available(release.clone());
                     if can_auto {
                         self.pending_auto_update = Some(release);
@@ -1777,7 +1814,7 @@ impl StreamHubApp {
                         ));
                     } else {
                         self.set_toast(format!(
-                            "Nueva versión disponible: {version} (GitHub Releases)"
+                            "Nueva versión disponible: {version} (haz clic en Actualizar)"
                         ));
                     }
                 }
@@ -1883,14 +1920,21 @@ impl StreamHubApp {
 
     fn top_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let p = self.palette();
+        let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        if fullscreen && self.tab == Tab::Player {
+            return;
+        }
         egui::Panel::top("top_bar")
             .frame(
                 egui::Frame::NONE
                     .fill(egui::Color32::TRANSPARENT)
-                    .inner_margin(egui::Margin::symmetric(16, 9)),
+                    .inner_margin(egui::Margin::symmetric(18, 10)),
             )
             .show(ui, |ui| {
+                let row_rect = ui.available_rect_before_wrap();
+                let compact = row_rect.width() < 860.0;
                 ui.horizontal(|ui| {
+                    // Left: Brand mark
                     if let Some(logo) = &self.logo {
                         ui.add(
                             egui::Image::from_texture(logo)
@@ -1898,91 +1942,138 @@ impl StreamHubApp {
                                 .corner_radius(9),
                         );
                     }
-                    ui.add_space(2.0);
+                    ui.add_space(4.0);
                     ui.label(
                         egui::RichText::new("StreamHub")
-                            .size(17.0)
+                            .size(17.5)
                             .strong()
                             .color(p.text),
                     );
 
-                    ui.add_space(16.0);
-                    let search_width = (ui.available_width() - 250.0).clamp(180.0, 470.0);
-                    let mut enter = false;
+                    // Center: Cozy segmented navigation pill bar
+                    ui.add_space(if compact { 10.0 } else { 24.0 });
                     egui::Frame::NONE
-                        .fill(p.surface2)
-                        .corner_radius(egui::CornerRadius::same(17))
-                        .stroke(egui::Stroke::new(1.0, p.border2))
-                        .inner_margin(egui::Margin::symmetric(12, 4))
+                        .fill(p.surface)
+                        .corner_radius(egui::CornerRadius::same(20))
+                        .stroke(egui::Stroke::new(1.0, p.border))
+                        .inner_margin(egui::Margin::symmetric(5, 4))
                         .show(ui, |ui| {
-                            ui.set_width(search_width);
-                            ui.set_height(26.0);
-                            ui.horizontal_centered(|ui| {
-                                let (icon_rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(14.0, 14.0),
-                                    egui::Sense::hover(),
-                                );
-                                icons::paint(
-                                    ui.painter(),
-                                    icon_rect,
-                                    Icon::Search,
-                                    p.muted,
-                                    egui::Color32::TRANSPARENT,
-                                );
-                                ui.add_space(4.0);
-                                let response = ui.add_sized(
-                                    [ui.available_width().max(60.0), 22.0],
-                                    egui::TextEdit::singleline(&mut self.global_search)
-                                        .frame(egui::Frame::NONE)
-                                        .hint_text("Buscar canal, categoría o pegar URL..."),
-                                );
-                                enter = response.lost_focus()
-                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                let tabs = [
+                                    (Tab::Player, "Reproductor"),
+                                    (Tab::Queue, "Cola"),
+                                    (Tab::Followed, "Seguidos"),
+                                    (Tab::Explore, "Explorar"),
+                                ];
+                                for (tab, label) in tabs {
+                                    let active = self.tab == tab
+                                        || (tab == Tab::Followed && self.tab == Tab::Favorites);
+                                    let btn = egui::Button::new(
+                                        egui::RichText::new(label)
+                                            .size(if compact { 11.5 } else { 12.5 })
+                                            .strong()
+                                            .color(if active { p.on_accent } else { p.muted }),
+                                    )
+                                    .fill(if active {
+                                        p.accent
+                                    } else {
+                                        egui::Color32::TRANSPARENT
+                                    })
+                                    .stroke(egui::Stroke::NONE)
+                                    .corner_radius(egui::CornerRadius::same(16))
+                                    .min_size(egui::vec2(if compact { 68.0 } else { 84.0 }, 28.0));
+                                    if ui.add(btn).clicked() {
+                                        self.tab = tab;
+                                    }
+                                }
                             });
                         });
-                    if enter {
-                        let query = self.global_search.trim().to_string();
-                        if !query.is_empty() {
-                            self.global_search.clear();
-                            self.run_global_search(ctx, &query);
-                        }
-                    }
 
+                    // Right: Quick Search (Ctrl+K), Theme, Chat, Settings, Updater
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let live = self.live.values().filter(|info| info.live).count();
-                        self.live_pill(ui, live, &p);
-                        if icons::button(ui, Icon::Chat, self.chat_panel, true, "Chat", &p).clicked()
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if icons::button(
+                            ui,
+                            Icon::Settings,
+                            self.tab == Tab::Settings,
+                            true,
+                            "Ajustes",
+                            &p,
+                        )
+                        .clicked()
                         {
-                            self.chat_panel = !self.chat_panel;
-                            if self.chat_panel {
-                                self.start_chat_thread();
-                                // Al abrir el panel se une a los canales en cola
-                                // y a los que se están reproduciendo.
-                                let mut channels: Vec<String> = self
-                                    .queue
-                                    .iter()
-                                    .map(|channel| channel.name.to_lowercase())
-                                    .collect();
-                                if let Some(channel) = &self.embedded_channel {
-                                    channels.push(channel.clone());
-                                }
-                                channels.extend(self.running.keys().cloned());
-                                channels.dedup();
-                                for channel in channels {
-                                    self.chat_join(&channel);
-                                }
-                                // La pestaña activa es la del stream en pantalla.
-                                if let Some(channel) = &self.embedded_channel {
-                                    self.chat_channel = Some(channel.clone());
-                                    self.chat_follow = true;
-                                } else if let Some((channel, _)) = self.running.iter().next() {
-                                    self.chat_channel = Some(channel.clone());
-                                    self.chat_follow = true;
-                                }
-                            }
+                            self.tab = if self.tab == Tab::Settings {
+                                Tab::Player
+                            } else {
+                                Tab::Settings
+                            };
                         }
-                        if icons::button(ui, Icon::Refresh, false, true, "Refrescar", &p).clicked() {
-                            self.refresh_current(ctx);
+                        if icons::button(ui, Icon::Chat, self.chat_panel, true, "Chat en vivo", &p)
+                            .clicked()
+                        {
+                            self.toggle_chat_panel();
+                        }
+                        let theme_icon = if self.cfg.theme.is_dark() {
+                            Icon::Sun
+                        } else {
+                            Icon::Moon
+                        };
+                        if icons::button(
+                            ui,
+                            theme_icon,
+                            false,
+                            true,
+                            "Cambiar tema claro/oscuro",
+                            &p,
+                        )
+                        .clicked()
+                        {
+                            self.toggle_theme(ctx);
+                        }
+                        // Search trigger pill (Ctrl+K)
+                        let search_btn = egui::Frame::NONE
+                            .fill(p.surface)
+                            .corner_radius(egui::CornerRadius::same(16))
+                            .stroke(egui::Stroke::new(1.0, p.border))
+                            .inner_margin(egui::Margin::symmetric(10, 5))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let (icon_rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(13.0, 13.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    icons::paint(
+                                        ui.painter(),
+                                        icon_rect,
+                                        Icon::Search,
+                                        p.muted,
+                                        egui::Color32::TRANSPARENT,
+                                    );
+                                    if !compact {
+                                        egui::Frame::NONE
+                                            .fill(p.surface2)
+                                            .corner_radius(egui::CornerRadius::same(6))
+                                            .inner_margin(egui::Margin::symmetric(6, 1))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    egui::RichText::new("Ctrl+K")
+                                                        .size(10.0)
+                                                        .monospace()
+                                                        .color(p.muted),
+                                                );
+                                            });
+                                    }
+                                });
+                            })
+                            .response
+                            .interact(egui::Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Búsqueda rápida (Ctrl+K)");
+                        if search_btn.clicked() {
+                            self.quick_search_open = true;
+                            self.quick_search_focus = true;
                         }
                         match &self.update_state {
                             UpdateState::Available(release) => {
@@ -1999,7 +2090,9 @@ impl StreamHubApp {
                                         .fill(p.accent)
                                         .corner_radius(egui::CornerRadius::same(12)),
                                     )
-                                    .on_hover_text("Descargar e instalar nueva versión desde GitHub")
+                                    .on_hover_text(
+                                        "Descargar e instalar nueva versión desde GitHub",
+                                    )
                                     .clicked()
                                 {
                                     self.spawn_update_download(ctx, release);
@@ -2017,17 +2110,232 @@ impl StreamHubApp {
                     });
                 });
             });
-        // Delicate bottom border separating header from workspace.
-        let top_rect = ui.min_rect();
-        ui.painter().line_segment(
-            [
-                egui::pos2(top_rect.left(), top_rect.bottom()),
-                egui::pos2(top_rect.right(), top_rect.bottom()),
-            ],
-            egui::Stroke::new(1.0, p.border),
-        );
     }
 
+    fn toggle_chat_panel(&mut self) {
+        self.chat_panel = !self.chat_panel;
+        if self.chat_panel {
+            self.start_chat_thread();
+            let mut channels: Vec<String> = self
+                .queue
+                .iter()
+                .map(|channel| channel.name.to_lowercase())
+                .collect();
+            if let Some(channel) = &self.embedded_channel {
+                channels.push(channel.clone());
+            }
+            channels.extend(self.running.keys().cloned());
+            channels.dedup();
+            for channel in channels {
+                self.chat_join(&channel);
+            }
+            if let Some(channel) = &self.embedded_channel {
+                self.chat_channel = Some(channel.clone());
+                self.chat_follow = true;
+            } else if let Some((channel, _)) = self.running.iter().next() {
+                self.chat_channel = Some(channel.clone());
+                self.chat_follow = true;
+            }
+        }
+    }
+
+    /// Centered Ctrl+K quick search & channel switcher palette.
+    fn quick_search_overlay(&mut self, ctx: &egui::Context) {
+        if !self.quick_search_open {
+            return;
+        }
+        let p = self.palette();
+        let viewport = ctx.viewport_rect();
+        egui::Area::new(egui::Id::unique("quick_search_backdrop"))
+            .fixed_pos(viewport.min)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                let resp = ui.allocate_response(viewport.size(), egui::Sense::click());
+                ui.painter().rect_filled(
+                    viewport,
+                    egui::CornerRadius::ZERO,
+                    egui::Color32::from_black_alpha(125),
+                );
+                if resp.clicked() {
+                    self.quick_search_open = false;
+                }
+            });
+
+        let modal_w = (viewport.width() - 40.0).clamp(320.0, 520.0);
+        let modal_pos = egui::pos2(
+            viewport.center().x - modal_w * 0.5,
+            viewport.top() + (viewport.height() * 0.14).max(56.0),
+        );
+        let mut play_channel: Option<String> = None;
+        let mut run_query: Option<String> = None;
+
+        egui::Area::new(egui::Id::unique("quick_search_modal"))
+            .fixed_pos(modal_pos)
+            .order(egui::Order::Tooltip)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(p.surface)
+                    .corner_radius(egui::CornerRadius::same(16))
+                    .stroke(egui::Stroke::new(1.0, p.border2))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 12],
+                        blur: 32,
+                        spread: 0,
+                        color: egui::Color32::from_black_alpha(110),
+                    })
+                    .inner_margin(egui::Margin::same(14))
+                    .show(ui, |ui| {
+                        ui.set_width(modal_w - 28.0);
+                        ui.horizontal(|ui| {
+                            let (icon_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(16.0, 16.0),
+                                egui::Sense::hover(),
+                            );
+                            icons::paint(
+                                ui.painter(),
+                                icon_rect,
+                                Icon::Search,
+                                p.accent,
+                                egui::Color32::TRANSPARENT,
+                            );
+                            let resp = ui.add_sized(
+                                [ui.available_width() - 34.0, 26.0],
+                                egui::TextEdit::singleline(&mut self.global_search)
+                                    .frame(egui::Frame::NONE)
+                                    .hint_text("Buscar canal, categoría o pegar URL de Twitch..."),
+                            );
+                            if self.quick_search_focus {
+                                resp.request_focus();
+                                self.quick_search_focus = false;
+                            }
+                            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                let q = self.global_search.trim().to_string();
+                                if !q.is_empty() {
+                                    run_query = Some(q);
+                                }
+                            }
+                            if icons::button(ui, Icon::Close, false, true, "Cerrar (Esc)", &p)
+                                .clicked()
+                            {
+                                self.quick_search_open = false;
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+
+                        let filter = self.global_search.trim().to_lowercase();
+                        let mut candidates: Vec<(String, String, bool, u64)> = Vec::new();
+                        let mut seen = HashSet::new();
+                        for ch in &self.queue {
+                            let key = ch.name.to_lowercase();
+                            if seen.insert(key.clone()) {
+                                let info = self.live.get(&key);
+                                candidates.push((
+                                    key,
+                                    ch.label().to_string(),
+                                    info.map(|i| i.live).unwrap_or(false),
+                                    info.map(|i| i.viewers).unwrap_or(0),
+                                ));
+                            }
+                        }
+                        for f in &self.followed {
+                            let key = f.broadcaster_login.to_lowercase();
+                            if seen.insert(key.clone()) {
+                                let info = self.live.get(&key);
+                                let live = info.map(|i| i.live).unwrap_or(false);
+                                if live || !filter.is_empty() {
+                                    candidates.push((
+                                        key,
+                                        f.broadcaster_name.clone(),
+                                        live,
+                                        info.map(|i| i.viewers).unwrap_or(0),
+                                    ));
+                                }
+                            }
+                        }
+                        candidates.retain(|(key, name, _, _)| {
+                            filter.is_empty()
+                                || key.contains(&filter)
+                                || name.to_lowercase().contains(&filter)
+                        });
+                        candidates.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.3.cmp(&a.3)));
+                        candidates.truncate(8);
+
+                        if candidates.is_empty() {
+                            ui.label(
+                                egui::RichText::new(
+                                    "Pulsa Enter para buscar en Twitch o añadir la URL directamente.",
+                                )
+                                .size(11.5)
+                                .color(p.muted),
+                            );
+                        } else {
+                            for (key, display, live, viewers) in candidates {
+                                let row = egui::Frame::NONE
+                                    .fill(p.surface2)
+                                    .corner_radius(egui::CornerRadius::same(10))
+                                    .inner_margin(egui::Margin::symmetric(10, 7))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            ui.colored_label(
+                                                if live { p.green } else { p.dim },
+                                                "●",
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(&display)
+                                                    .size(12.5)
+                                                    .strong()
+                                                    .color(p.text),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if live {
+                                                        ui.label(
+                                                            egui::RichText::new(format!(
+                                                                "{} esp.",
+                                                                format_count(viewers)
+                                                            ))
+                                                            .size(11.0)
+                                                            .color(p.green),
+                                                        );
+                                                    } else {
+                                                        ui.label(
+                                                            egui::RichText::new("Offline")
+                                                                .size(10.5)
+                                                                .color(p.dim),
+                                                        );
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    })
+                                    .response
+                                    .interact(egui::Sense::click())
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if row.clicked() {
+                                    play_channel = Some(key);
+                                }
+                                ui.add_space(4.0);
+                            }
+                        }
+                    });
+            });
+
+        if let Some(ch) = play_channel {
+            self.quick_search_open = false;
+            self.global_search.clear();
+            self.start_embedded(ctx, &ch, false);
+        } else if let Some(q) = run_query {
+            self.quick_search_open = false;
+            self.global_search.clear();
+            self.run_global_search(ctx, &q);
+        }
+    }
+
+    #[allow(dead_code)]
     fn live_pill(&self, ui: &mut egui::Ui, live: usize, p: &Palette) {
         let text = format!("{live} en vivo");
         let font = egui::FontId::new(10.0, egui::FontFamily::Monospace);
@@ -2044,12 +2352,11 @@ impl StreamHubApp {
         );
         let color = if live > 0 { p.green } else { p.dim };
         let dot = egui::pos2(rect.min.x + 11.0, rect.center().y);
-        ui.painter().circle_filled(dot, 3.2, color);
         if live > 0 {
-            let pulse = (ui.ctx().input(|i| i.time) as f32 * 2.2).sin() * 0.5 + 0.5;
             ui.painter()
-                .circle_stroke(dot, 3.2 + pulse * 3.0, egui::Stroke::new(1.0, color.gamma_multiply(1.0 - pulse)));
+                .circle_filled(dot, 5.5, color.gamma_multiply(0.22));
         }
+        ui.painter().circle_filled(dot, 3.2, color);
         ui.painter().galley(
             egui::pos2(rect.min.x + 19.0, rect.center().y - galley.size().y / 2.0),
             galley,
@@ -2108,6 +2415,7 @@ impl StreamHubApp {
             });
     }
 
+    #[allow(dead_code)]
     fn side_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let p = self.palette();
         // Ancho animado: contraído (64) o expandido (arrastrable 180-320).
@@ -2406,196 +2714,200 @@ impl StreamHubApp {
 
     fn tab_player(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let p = self.palette();
+        let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+
         let Some(player) = self.embedded.clone() else {
-            let rect = ui.available_rect_before_wrap();
-            let painter = ui.painter();
-            painter.text(
-                egui::pos2(rect.center().x, rect.center().y - 26.0),
-                egui::Align2::CENTER_CENTER,
-                "No hay vídeo integrado",
-                egui::FontId::proportional(17.0),
-                p.text,
-            );
-            painter.text(
-                egui::pos2(rect.center().x, rect.center().y + 2.0),
-                egui::Align2::CENTER_CENTER,
-                "Pulsa Reproducir en un canal para verlo aquí (backend glow).",
-                egui::FontId::proportional(12.0),
-                p.muted,
-            );
+            egui::Frame::NONE
+                .fill(p.surface)
+                .stroke(egui::Stroke::new(1.0, p.border))
+                .corner_radius(egui::CornerRadius::same(16))
+                .inner_margin(egui::Margin::same(16))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.set_min_height((ui.available_height() - 12.0).max(260.0));
+                    let hero_h = (ui.available_height() - 165.0).max(160.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), hero_h),
+                        egui::Layout::centered_and_justified(egui::Direction::TopDown),
+                        |ui| {
+                            ui.vertical_centered(|ui| {
+                                ui.add_space((hero_h * 0.28).max(16.0));
+                                ui.label(
+                                    egui::RichText::new("Tu sala de streams está lista")
+                                        .size(18.0)
+                                        .strong()
+                                        .color(p.text),
+                                );
+                                ui.add_space(6.0);
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Elige un canal en Cola rápida o pulsa Ctrl+K para buscar y reproducir.",
+                                    )
+                                    .size(12.5)
+                                    .color(p.muted),
+                                );
+                            });
+                        },
+                    );
+                    ui.separator();
+                    ui.add_space(8.0);
+                    self.quick_queue_dock(ui, ctx, &p);
+                });
             return;
         };
         let snap = player.snapshot();
 
-        // El vídeo ocupa el panel superior; debajo mostramos la tarjeta de
-        // información del stream (salvo en pantalla completa).
-        let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-        let avail = ui.available_size();
-        let info_reserve = if fullscreen { 4.0 } else { 126.0 };
-        let max_height = (avail.y - info_reserve).max(150.0);
-        let mut width = avail.x.max(200.0);
-        let mut height = width * 9.0 / 16.0;
-        if height > max_height {
-            height = max_height;
-            width = height * 16.0 / 9.0;
-        }
-        let start = ui.cursor().min;
-        let rect = egui::Rect::from_min_size(
-            egui::pos2(start.x + ((avail.x - width) * 0.5).max(0.0), start.y),
-            egui::vec2(width, height),
-        );
-        let video = ui.allocate_rect(rect, egui::Sense::click());
-
-        // Doble clic: pantalla completa. Clic simple: pausa.
-        if video.double_clicked() {
-            let fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fs));
-        } else if video.clicked() {
-            player.toggle_pause();
-            ctx.request_repaint();
-        }
-
-        let painter = ui.painter().clone();
-        painter.rect_filled(rect, egui::CornerRadius::same(12), egui::Color32::BLACK);
-        player.paint(ui, rect);
-
-        // Visibilidad de los controles: siempre que no haya vídeo activo;
-        // si lo hay, al mover el ratón sobre el vídeo y durante 2,5 s.
-        let pointer = ctx.pointer_latest_pos();
-        let inside = pointer.map(|pos| rect.contains(pos)).unwrap_or(false);
-        let moving = ctx.input(|i| i.pointer.delta().length() > 1.0);
-        if inside && moving {
-            self.controls_at = Instant::now();
-        }
-        let show_controls = !snap.phase.is_active()
-            || inside
-            || self.controls_at.elapsed() < Duration::from_secs_f32(2.5);
-        let controls_t =
-            ctx.animate_bool_with_time(egui::Id::unique("player_controls"), show_controls, 0.25);
-
-        // Cargando o con búfer: anillo giratorio sobre el vídeo.
-        if matches!(
-            snap.phase,
-            embedded::Phase::Resolving | embedded::Phase::Loading | embedded::Phase::Buffering
-        ) {
-            spinner(&painter, rect.center(), 22.0, ctx.input(|i| i.time), p.text);
-            ctx.request_repaint();
-        }
-
-        if !snap.phase.is_active() {
-            painter.rect_filled(
-                rect,
-                egui::CornerRadius::same(12),
-                egui::Color32::from_black_alpha(160),
+        let render_stage = |this: &mut Self, ui: &mut egui::Ui| {
+            let avail = ui.available_size();
+            let show_dock = !fullscreen && avail.y >= 460.0;
+            let info_reserve = if fullscreen {
+                4.0
+            } else if show_dock {
+                228.0
+            } else {
+                92.0
+            };
+            let max_height = (avail.y - info_reserve).max(160.0);
+            let mut width = avail.x.max(200.0);
+            let mut height = width * 9.0 / 16.0;
+            if height > max_height {
+                height = max_height;
+                width = height * 16.0 / 9.0;
+            }
+            let start = ui.cursor().min;
+            let rect = egui::Rect::from_min_size(
+                egui::pos2(start.x + ((avail.x - width) * 0.5).max(0.0), start.y),
+                egui::vec2(width, height),
             );
-            painter.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                snap.phase.label(),
-                egui::FontId::proportional(15.0),
-                p.text,
-            );
-        }
+            let video = ui.allocate_rect(rect, egui::Sense::click());
 
-        if controls_t > 0.01 {
-            // Cabecera superpuesta arriba.
-            let head = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), 38.0));
-            painter.rect_filled(
-                head,
-                egui::CornerRadius::same(12),
-                egui::Color32::from_black_alpha((120.0 * controls_t) as u8),
-            );
-            let mut child = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(head.shrink2(egui::vec2(12.0, 4.0)))
-                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
-            );
-            child.set_opacity(controls_t);
-            child.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(snap.channel.to_uppercase())
-                        .size(13.0)
-                        .strong()
-                        .color(p.text),
+            if video.double_clicked() {
+                let fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fs));
+            } else if video.clicked() {
+                player.toggle_pause();
+                ctx.request_repaint();
+            }
+
+            let painter = ui.painter().clone();
+            let radius = if fullscreen { 0 } else { 14 };
+            painter.rect_filled(rect, egui::CornerRadius::same(radius), egui::Color32::BLACK);
+            player.paint(ui, rect);
+
+            // Top-left LIVE pill (Cozy Lounge mint green badge).
+            if snap.phase.is_active() {
+                let live_rect = egui::Rect::from_min_size(
+                    rect.min + egui::vec2(14.0, 14.0),
+                    egui::vec2(48.0, 22.0),
                 );
-                ui.add_space(6.0);
-                let live = snap.phase.is_active();
-                let color = if live { p.green } else { p.dim };
-                ui.label(
-                    egui::RichText::new(if live { "● EN DIRECTO" } else { "● INACTIVO" })
-                        .monospace()
-                        .size(9.0)
-                        .color(color),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        egui::RichText::new(snap.phase.label())
-                            .size(10.5)
-                            .color(p.muted),
-                    );
-                });
-            });
-
-            // Barra de controles superpuesta abajo, con degradado para
-            // separarla del vídeo.
-            let bar_h = 46.0;
-            let bar = egui::Rect::from_min_size(
-                egui::pos2(rect.left(), rect.bottom() - bar_h),
-                egui::vec2(rect.width(), bar_h),
-            );
-            for i in 0..4 {
-                let seg_h = bar_h / 4.0;
-                let seg = egui::Rect::from_min_size(
-                    egui::pos2(bar.min.x, bar.min.y + seg_h * i as f32),
-                    egui::vec2(bar.width(), seg_h),
-                );
-                painter.rect_filled(
-                    seg,
-                    egui::CornerRadius::same(0),
-                    egui::Color32::from_black_alpha((30.0 * (i as f32 + 1.0) * controls_t) as u8),
+                painter.rect_filled(live_rect, egui::CornerRadius::same(7), p.green);
+                painter.text(
+                    live_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "LIVE",
+                    egui::FontId::new(11.0, egui::FontFamily::Proportional),
+                    theme::readable_on(p.green),
                 );
             }
-            let mut child = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(bar.shrink2(egui::vec2(12.0, 0.0)))
-                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
-            );
-            child.set_opacity(controls_t);
-            // En ventanas estrechas se ocultan volumen y calidad para que los
-            // botones esenciales sigan visibles.
-            let narrow = child.available_width() < 560.0;
-            child.horizontal(|ui| {
-                let icon = if snap.paused { Icon::Play } else { Icon::Pause };
-                let hint = if snap.paused { "Reanudar" } else { "Pausar" };
-                if icons::button(ui, icon, false, true, hint, &p).clicked() {
-                    player.toggle_pause();
-                    ctx.request_repaint();
-                }
-                let mute_icon = if snap.muted { Icon::Mute } else { Icon::Volume };
-                if icons::button(ui, mute_icon, snap.muted, true, "Silenciar", &p).clicked() {
-                    player.toggle_mute();
-                    ctx.request_repaint();
-                }
-                if !narrow {
+
+            let pointer = ctx.pointer_latest_pos();
+            let inside = pointer.map(|pos| rect.contains(pos)).unwrap_or(false);
+            let moving = ctx.input(|i| i.pointer.delta().length() > 1.0);
+            if inside && moving {
+                this.controls_at = Instant::now();
+            }
+            let show_controls = !snap.phase.is_active()
+                || snap.paused
+                || inside
+                || this.controls_at.elapsed() < Duration::from_secs_f32(2.5);
+            let controls_t =
+                ctx.animate_bool_with_time(egui::Id::unique("player_controls"), show_controls, 0.25);
+
+            if matches!(
+                snap.phase,
+                embedded::Phase::Resolving | embedded::Phase::Loading | embedded::Phase::Buffering
+            ) {
+                spinner(&painter, rect.center(), 22.0, ctx.input(|i| i.time), p.text);
+                ctx.request_repaint();
+            }
+
+            if !snap.phase.is_active() {
+                painter.rect_filled(
+                    rect,
+                    egui::CornerRadius::same(radius),
+                    egui::Color32::from_black_alpha(155),
+                );
+                painter.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    snap.phase.label(),
+                    egui::FontId::proportional(15.0),
+                    p.text,
+                );
+            }
+
+            // Floating bottom control capsule (Cozy Lounge style).
+            if controls_t > 0.01 {
+                let narrow = rect.width() < 540.0;
+                let pill_w = (rect.width() - 28.0).clamp(280.0, if narrow { 460.0 } else { 540.0 });
+                let pill_h = 42.0;
+                let pill_rect = egui::Rect::from_center_size(
+                    egui::pos2(rect.center().x, rect.bottom() - pill_h * 0.5 - 14.0),
+                    egui::vec2(pill_w, pill_h),
+                );
+                painter.rect_filled(
+                    pill_rect,
+                    egui::CornerRadius::same(21),
+                    egui::Color32::from_rgba_unmultiplied(28, 22, 36, (218.0 * controls_t) as u8),
+                );
+                painter.rect_stroke(
+                    pill_rect,
+                    egui::CornerRadius::same(21),
+                    egui::Stroke::new(1.0, theme::with_alpha(p.border2, controls_t)),
+                    egui::StrokeKind::Inside,
+                );
+
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(pill_rect.shrink2(egui::vec2(12.0, 4.0)))
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                child.set_opacity(controls_t);
+                let slider_w = if narrow { 58.0 } else { 96.0 };
+                let quality_w = if narrow { 68.0 } else { 82.0 };
+                child.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    let icon = if snap.paused { Icon::Play } else { Icon::Pause };
+                    let hint = if snap.paused { "Reanudar" } else { "Pausar" };
+                    if icons::button(ui, icon, false, true, hint, &p).clicked() {
+                        player.toggle_pause();
+                        ctx.request_repaint();
+                    }
+                    let mute_icon = if snap.muted { Icon::Mute } else { Icon::Volume };
+                    if icons::button(ui, mute_icon, snap.muted, true, "Silenciar", &p).clicked() {
+                        player.toggle_mute();
+                        this.cfg.embedded_muted = !snap.muted;
+                        let _ = this.cfg.save();
+                        ctx.request_repaint();
+                    }
                     let mut volume = snap.volume;
                     let response = ui.add_sized(
-                        [120.0, 24.0],
+                        [slider_w, 22.0],
                         egui::Slider::new(&mut volume, 0..=100).show_value(false),
                     );
                     if response.changed() {
                         player.set_volume(volume);
+                        this.cfg.embedded_volume = volume;
+                        this.cfg.embedded_muted = false;
                     }
-                    ui.label(
-                        egui::RichText::new(format!("{}%", snap.volume))
-                            .size(10.5)
-                            .color(p.muted),
-                    );
+                    if response.drag_stopped() {
+                        let _ = this.cfg.save();
+                    }
 
-                    ui.add_space(4.0);
                     let selected = embedded::quality_label(&snap.quality).to_string();
                     egui::ComboBox::from_id_salt("embedded_quality")
                         .selected_text(selected)
-                        .width(88.0)
+                        .width(quality_w)
                         .show_ui(ui, |ui| {
                             for quality in embedded::QUALITIES {
                                 if ui
@@ -2610,56 +2922,313 @@ impl StreamHubApp {
                                 }
                             }
                         });
-                }
 
-                ui.add_space(2.0);
-                if icons::button(
-                    ui,
-                    Icon::Video,
-                    !snap.audio_only,
-                    true,
-                    if snap.audio_only {
-                        "Activar vídeo"
-                    } else {
-                        "Solo audio"
-                    },
-                    &p,
-                )
-                .clicked()
-                {
-                    player.set_video(snap.audio_only);
-                    ctx.request_repaint();
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if icons::button(ui, Icon::Close, false, true, "Cerrar reproductor", &p)
-                        .clicked()
-                    {
-                        self.stop_embedded();
-                    }
                     if icons::button(
                         ui,
-                        Icon::External,
-                        false,
+                        Icon::Headphones,
+                        snap.audio_only,
                         true,
-                        "Abrir en el reproductor externo",
+                        if snap.audio_only {
+                            "Volver a vídeo"
+                        } else {
+                            "Modo solo audio"
+                        },
                         &p,
                     )
                     .clicked()
                     {
-                        self.open_embedded_external(ctx);
-                    }
-                    if icons::button(ui, Icon::Refresh, false, true, "Reintentar", &p).clicked() {
-                        player.reload(ctx);
+                        player.set_video(ctx, snap.audio_only);
                         ctx.request_repaint();
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if icons::button(ui, Icon::Close, false, true, "Cerrar reproductor", &p)
+                            .clicked()
+                        {
+                            this.stop_embedded();
+                        }
+                        let fs_icon = if fullscreen {
+                            Icon::Minimize
+                        } else {
+                            Icon::Maximize
+                        };
+                        let fs_hint = if fullscreen {
+                            "Salir de pantalla completa (F / Esc)"
+                        } else {
+                            "Pantalla completa (F)"
+                        };
+                        if icons::button(ui, fs_icon, fullscreen, true, fs_hint, &p).clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
+                        }
+                        if icons::button(
+                            ui,
+                            Icon::External,
+                            false,
+                            true,
+                            "Abrir en reproductor externo",
+                            &p,
+                        )
+                        .clicked()
+                        {
+                            this.open_embedded_external(ctx);
+                        }
+                        if icons::button(ui, Icon::Refresh, false, true, "Reintentar", &p).clicked()
+                        {
+                            player.reload(ctx);
+                            ctx.request_repaint();
+                        }
+                    });
+                });
+            }
+
+            if !fullscreen {
+                ui.add_space(10.0);
+                this.player_stream_info(ui, &snap.channel, &p);
+                if show_dock {
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    this.quick_queue_dock(ui, ctx, &p);
+                }
+            }
+        };
+
+        if fullscreen {
+            render_stage(self, ui);
+        } else {
+            egui::Frame::NONE
+                .fill(p.surface)
+                .stroke(egui::Stroke::new(1.0, p.border))
+                .corner_radius(egui::CornerRadius::same(16))
+                .inner_margin(egui::Margin::same(12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    render_stage(self, ui);
+                });
+        }
+    }
+
+    /// Horizontal Quick Queue strip ("Cola rápida") + Grid launch tile below the player.
+    fn quick_queue_dock(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: &Palette) {
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("Cola rápida")
+                    .size(12.5)
+                    .strong()
+                    .color(p.muted),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let live_total = self.live.values().filter(|i| i.live).count();
+                ui.label(
+                    egui::RichText::new(format!("{live_total} en vivo"))
+                        .size(10.5)
+                        .color(if live_total > 0 { p.green } else { p.dim }),
+                );
+            });
+        });
+        ui.add_space(6.0);
+
+        // Collect live channels from queue first, then favorites/followed as fallback.
+        let mut items: Vec<(String, String, bool, u64, String)> = Vec::new();
+        let mut seen = HashSet::new();
+        for ch in &self.queue {
+            let key = ch.name.to_lowercase();
+            if seen.insert(key.clone()) {
+                let info = self.live.get(&key);
+                items.push((
+                    key,
+                    ch.label().to_string(),
+                    info.map(|i| i.live).unwrap_or(false),
+                    info.map(|i| i.viewers).unwrap_or(0),
+                    info.map(|i| i.thumbnail_url.clone()).unwrap_or_default(),
+                ));
+            }
+        }
+        for fav in &self.cfg.favorites {
+            let key = fav.to_lowercase();
+            let info = self.live.get(&key);
+            if info.map(|i| i.live).unwrap_or(false) && seen.insert(key.clone()) {
+                items.push((
+                    key.clone(),
+                    self.display_for(&key),
+                    true,
+                    info.map(|i| i.viewers).unwrap_or(0),
+                    info.map(|i| i.thumbnail_url.clone()).unwrap_or_default(),
+                ));
+            }
+        }
+        for f in &self.followed {
+            if items.len() >= 10 {
+                break;
+            }
+            let key = f.broadcaster_login.to_lowercase();
+            let info = self.live.get(&key);
+            if info.map(|i| i.live).unwrap_or(false) && seen.insert(key.clone()) {
+                items.push((
+                    key,
+                    f.broadcaster_name.clone(),
+                    true,
+                    info.map(|i| i.viewers).unwrap_or(0),
+                    info.map(|i| i.thumbnail_url.clone()).unwrap_or_default(),
+                ));
+            }
+        }
+        items.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.3.cmp(&a.3)));
+        items.truncate(8);
+
+        let mut switch_to: Option<String> = None;
+        let mut launch_grid = false;
+
+        egui::ScrollArea::horizontal()
+            .id_salt("quick_queue_scroll")
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    for (key, display, is_live, viewers, thumb_url) in &items {
+                        let is_current = self.embedded_channel.as_deref() == Some(key.as_str());
+                        let card_w = 148.0;
+                        let thumb_h = 80.0;
+                        let card_res = ui
+                            .vertical(|ui| {
+                                ui.set_width(card_w);
+                                ui.spacing_mut().item_spacing.y = 5.0;
+                                let (thumb_rect, resp) = ui.allocate_exact_size(
+                                    egui::vec2(card_w, thumb_h),
+                                    egui::Sense::click(),
+                                );
+                                let painter = ui.painter();
+                                painter.rect_filled(
+                                    thumb_rect,
+                                    egui::CornerRadius::same(10),
+                                    p.surface2,
+                                );
+                                if !thumb_url.is_empty() {
+                                    if let Some(tex) =
+                                        self.images.get(ui.ctx(), thumb_url, 320, 180)
+                                    {
+                                        egui::Image::from_texture((tex.id(), thumb_rect.size()))
+                                            .corner_radius(10.0)
+                                            .paint_at(ui, thumb_rect);
+                                    }
+                                }
+                                let stroke_col = if is_current {
+                                    p.accent
+                                } else if resp.hovered() {
+                                    p.border2
+                                } else {
+                                    p.border
+                                };
+                                painter.rect_stroke(
+                                    thumb_rect,
+                                    egui::CornerRadius::same(10),
+                                    egui::Stroke::new(if is_current { 2.0 } else { 1.0 }, stroke_col),
+                                    egui::StrokeKind::Inside,
+                                );
+                                if *is_live {
+                                    let live_r = egui::Rect::from_min_size(
+                                        thumb_rect.min + egui::vec2(6.0, 6.0),
+                                        egui::vec2(34.0, 15.0),
+                                    );
+                                    painter.rect_filled(
+                                        live_r,
+                                        egui::CornerRadius::same(4),
+                                        egui::Color32::from_black_alpha(185),
+                                    );
+                                    painter.text(
+                                        live_r.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        "LIVE",
+                                        egui::FontId::proportional(8.5),
+                                        p.text,
+                                    );
+                                }
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    self.avatar(ui, key, 18.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(display)
+                                                .size(11.0)
+                                                .strong()
+                                                .color(p.text),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if *is_live {
+                                                ui.label(
+                                                    egui::RichText::new(format_count(*viewers))
+                                                        .size(10.0)
+                                                        .color(p.muted),
+                                                );
+                                                ui.colored_label(p.green, "●");
+                                            }
+                                        },
+                                    );
+                                });
+                                resp
+                            })
+                            .inner
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if card_res.clicked() {
+                            switch_to = Some(key.clone());
+                        }
+                    }
+
+                    // Rose-bordered "Cuadrícula" multistream launch tile
+                    let (grid_rect, grid_resp) = ui.allocate_exact_size(
+                        egui::vec2(92.0, 103.0),
+                        egui::Sense::click(),
+                    );
+                    let g_fill = if grid_resp.hovered() {
+                        p.accent_weak
+                    } else {
+                        p.surface2
+                    };
+                    ui.painter()
+                        .rect_filled(grid_rect, egui::CornerRadius::same(12), g_fill);
+                    ui.painter().rect_stroke(
+                        grid_rect,
+                        egui::CornerRadius::same(12),
+                        egui::Stroke::new(1.5, p.accent),
+                        egui::StrokeKind::Inside,
+                    );
+                    let icon_rect = egui::Rect::from_center_size(
+                        egui::pos2(grid_rect.center().x, grid_rect.center().y - 12.0),
+                        egui::vec2(22.0, 22.0),
+                    );
+                    icons::paint(
+                        ui.painter(),
+                        icon_rect,
+                        Icon::Grid,
+                        p.accent,
+                        egui::Color32::TRANSPARENT,
+                    );
+                    ui.painter().text(
+                        egui::pos2(grid_rect.center().x, grid_rect.center().y + 18.0),
+                        egui::Align2::CENTER_CENTER,
+                        "Cuadrícula",
+                        egui::FontId::proportional(11.5),
+                        p.text,
+                    );
+                    if grid_resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Abrir todos los canales de la cola en cuadrícula")
+                        .clicked()
+                    {
+                        launch_grid = true;
                     }
                 });
             });
-        }
 
-        if !fullscreen {
-            ui.add_space(8.0);
-            self.player_stream_info(ui, &snap.channel, &p);
+        if let Some(ch) = switch_to {
+            self.start_embedded(ctx, &ch, false);
+        } else if launch_grid {
+            self.start_grid(ctx);
         }
     }
 
@@ -2695,219 +3264,128 @@ impl StreamHubApp {
         let is_fav = self.is_favorite(&key);
         let uptime = self.embedded_started.map(|started| started.elapsed());
 
-        egui::Frame::NONE
-            .fill(p.surface)
-            .stroke(egui::Stroke::new(1.0, p.border))
-            .corner_radius(egui::CornerRadius::same(14))
-            .inner_margin(egui::Margin::symmetric(14, 10))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
+        // Cozy Lounge integrated stream header (no nested card border).
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+
+            // Channel avatar with mint live ring.
+            ui.vertical(|ui| {
+                let pos = ui.cursor().min;
+                self.avatar(ui, &key, 44.0);
+                if is_live {
+                    let center = pos + egui::vec2(22.0, 22.0);
+                    ui.painter().circle_stroke(
+                        center,
+                        24.0,
+                        egui::Stroke::new(2.0, p.green),
+                    );
+                }
+            });
+
+            // Middle: bold stream title on top, concise metadata row below.
+            let right_reserve = 180.0;
+            let text_width = (ui.available_width() - right_reserve).max(140.0);
+            ui.vertical(|ui| {
+                ui.set_max_width(text_width);
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&title)
+                            .size(15.0)
+                            .strong()
+                            .color(p.text),
+                    )
+                    .truncate(),
+                );
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
-
-                    // Channel avatar with subtle live ring.
-                    let avatar_box = ui.vertical(|ui| {
-                        let pos = ui.cursor().min;
-                        self.avatar(ui, &key, 46.0);
-                        if is_live {
-                            let center = pos + egui::vec2(23.0, 23.0);
-                            ui.painter().circle_stroke(
-                                center,
-                                25.0,
-                                egui::Stroke::new(2.0, p.red),
-                            );
-                        }
-                    });
-                    let _ = avatar_box;
-
-                    // Middle: channel name, title, and category pill.
-                    let right_reserve = 220.0;
-                    let text_width = (ui.available_width() - right_reserve).max(160.0);
-                    ui.vertical(|ui| {
-                        ui.set_max_width(text_width);
-                        ui.spacing_mut().item_spacing.y = 3.0;
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            ui.label(
-                                egui::RichText::new(&display)
-                                    .size(15.0)
-                                    .strong()
-                                    .color(p.text),
-                            );
-                            if is_live {
-                                egui::Frame::NONE
-                                    .fill(theme::with_alpha(p.red, 0.16))
-                                    .corner_radius(egui::CornerRadius::same(8))
-                                    .inner_margin(egui::Margin::symmetric(7, 2))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            egui::RichText::new("EN VIVO")
-                                                .size(9.0)
-                                                .strong()
-                                                .color(p.red),
-                                        );
-                                    });
-                            }
-                        });
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(&title)
-                                    .size(12.5)
-                                    .color(p.text),
-                            )
-                            .truncate(),
-                        );
-                        if !game.is_empty() {
-                            egui::Frame::NONE
-                                .fill(p.accent_weak)
-                                .corner_radius(egui::CornerRadius::same(10))
-                                .inner_margin(egui::Margin::symmetric(8, 2))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        egui::RichText::new(&game)
-                                            .size(10.5)
-                                            .color(p.accent),
-                                    );
-                                });
-                        }
-                    });
-
-                    // Right: Follow / Favorite buttons on top, viewers + uptime below.
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 6.0;
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    if icons::button(
-                                        ui,
-                                        Icon::Heart,
-                                        is_fav,
-                                        true,
-                                        if is_fav {
-                                            "Quitar de favoritos"
-                                        } else {
-                                            "Añadir a favoritos"
-                                        },
-                                        p,
-                                    )
-                                    .clicked()
-                                    {
-                                        self.toggle_favorite(&key);
-                                    }
-
-                                    let follow_label = if is_followed {
-                                        "Siguiendo"
-                                    } else {
-                                        "Seguir"
-                                    };
-                                    let follow_btn = egui::Button::new(
-                                        egui::RichText::new(follow_label)
-                                            .size(11.5)
-                                            .strong()
-                                            .color(if is_followed { p.text } else { p.on_accent }),
-                                    )
-                                    .fill(if is_followed { p.surface2 } else { p.accent })
-                                    .stroke(egui::Stroke::new(
-                                        1.0,
-                                        if is_followed { p.border2 } else { p.accent },
-                                    ))
-                                    .corner_radius(egui::CornerRadius::same(14))
-                                    .min_size(egui::vec2(86.0, 28.0));
-                                    if ui
-                                        .add(follow_btn)
-                                        .on_hover_text(format!(
-                                            "Abrir twitch.tv/{key} para gestionar seguimiento"
-                                        ))
-                                        .clicked()
-                                    {
-                                        let _ = std::process::Command::new("cmd")
-                                            .args(["/C", "start", "", &format!("https://twitch.tv/{key}")])
-                                            .spawn();
-                                        self.set_toast(format!("Abriendo twitch.tv/{key}"));
-                                    }
-                                },
-                            );
-
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.spacing_mut().item_spacing.x = 10.0;
-                                    if let Some(&pts) = self.mining_points.get(&key) {
-                                        let pts_btn = egui::Button::new(
-                                            egui::RichText::new(format!("{} pts", format_count(pts)))
-                                                .size(11.0)
-                                                .strong()
-                                                .color(p.gold),
-                                        )
-                                        .fill(p.surface2)
-                                        .stroke(egui::Stroke::new(1.0, p.border2))
-                                        .corner_radius(egui::CornerRadius::same(12));
-                                        if ui
-                                            .add(pts_btn)
-                                            .on_hover_text("Puntos del canal (clic para ver y canjear recompensas)")
-                                            .clicked()
-                                        {
-                                            if !self.chat_panel {
-                                                self.chat_panel = true;
-                                            }
-                                            self.chat_channel = Some(key.clone());
-                                            self.emote_picker = false;
-                                            self.points_popup_open = !self.points_popup_open;
-                                            self.mining_refresh_channel(&key);
-                                        }
-                                    }
-                                    if let Some(dur) = uptime {
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 4.0;
-                                            let (icon_rect, _) = ui.allocate_exact_size(
-                                                egui::vec2(12.0, 12.0),
-                                                egui::Sense::hover(),
-                                            );
-                                            icons::paint(
-                                                ui.painter(),
-                                                icon_rect,
-                                                Icon::Clock,
-                                                p.muted,
-                                                egui::Color32::TRANSPARENT,
-                                            );
-                                            ui.label(
-                                                egui::RichText::new(format_duration(dur))
-                                                    .size(11.0)
-                                                    .monospace()
-                                                    .color(p.muted),
-                                            );
-                                        });
-                                    }
-                                    if is_live {
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 4.0;
-                                            let (icon_rect, _) = ui.allocate_exact_size(
-                                                egui::vec2(13.0, 13.0),
-                                                egui::Sense::hover(),
-                                            );
-                                            icons::paint(
-                                                ui.painter(),
-                                                icon_rect,
-                                                Icon::Users,
-                                                p.red,
-                                                egui::Color32::TRANSPARENT,
-                                            );
-                                            ui.label(
-                                                egui::RichText::new(format_count(viewers))
-                                                    .size(11.5)
-                                                    .strong()
-                                                    .color(p.red),
-                                            );
-                                        });
-                                    }
-                                },
-                            );
-                        });
-                    });
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.colored_label(if is_live { p.green } else { p.dim }, "●");
+                    let mut meta = display.clone();
+                    if !game.is_empty() {
+                        meta.push_str(" • ");
+                        meta.push_str(&game);
+                    }
+                    if is_live {
+                        meta.push_str(" • ");
+                        meta.push_str(&format!("{} espectadores", format_count(viewers)));
+                    }
+                    if let Some(dur) = uptime {
+                        meta.push_str(" • ");
+                        meta.push_str(&format_duration(dur));
+                    }
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(meta)
+                                .size(12.0)
+                                .color(p.muted),
+                        )
+                        .truncate(),
+                    );
                 });
             });
+
+            // Right: clean icon actions + points badge.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if icons::button(
+                    ui,
+                    Icon::External,
+                    false,
+                    true,
+                    if is_followed {
+                        "Abrir en twitch.tv (Siguiendo)"
+                    } else {
+                        "Abrir en twitch.tv"
+                    },
+                    p,
+                )
+                .clicked()
+                {
+                    open_url(&format!("https://twitch.tv/{key}"));
+                    self.set_toast(format!("Abriendo twitch.tv/{key}"));
+                }
+                if icons::button(
+                    ui,
+                    Icon::Heart,
+                    is_fav,
+                    true,
+                    if is_fav {
+                        "Quitar de favoritos"
+                    } else {
+                        "Añadir a favoritos"
+                    },
+                    p,
+                )
+                .clicked()
+                {
+                    self.toggle_favorite(&key);
+                }
+                if let Some(&pts) = self.mining_points.get(&key) {
+                    let pts_btn = egui::Button::new(
+                        egui::RichText::new(format!("{} pts", format_count(pts)))
+                            .size(11.0)
+                            .strong()
+                            .color(p.gold),
+                    )
+                    .fill(p.surface2)
+                    .stroke(egui::Stroke::new(1.0, p.border2))
+                    .corner_radius(egui::CornerRadius::same(12));
+                    if ui
+                        .add(pts_btn)
+                        .on_hover_text("Puntos del canal (clic para ver y canjear recompensas)")
+                        .clicked()
+                    {
+                        if !self.chat_panel {
+                            self.chat_panel = true;
+                        }
+                        self.chat_channel = Some(key.clone());
+                        self.emote_picker = false;
+                        self.points_popup_open = !self.points_popup_open;
+                        self.mining_refresh_channel(&key);
+                    }
+                }
+            });
+        });
     }
 
     fn tab_button(
@@ -3207,8 +3685,13 @@ impl StreamHubApp {
         }
 
         let total = self.followed.len();
+        let fav_count = self
+            .followed
+            .iter()
+            .filter(|ch| self.is_favorite(&ch.broadcaster_login))
+            .count();
         let offline_count = total.saturating_sub(live_count);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if filter_chip(
                 ui,
                 &format!("Todos {total}"),
@@ -3231,6 +3714,16 @@ impl StreamHubApp {
             }
             if filter_chip(
                 ui,
+                &format!("★ Favoritos {fav_count}"),
+                self.followed_filter == FollowFilter::Favorites,
+                &p,
+            )
+            .clicked()
+            {
+                self.followed_filter = FollowFilter::Favorites;
+            }
+            if filter_chip(
+                ui,
                 &format!("Sin emisión {offline_count}"),
                 self.followed_filter == FollowFilter::Offline,
                 &p,
@@ -3248,6 +3741,7 @@ impl StreamHubApp {
             .filter(|channel| match self.followed_filter {
                 FollowFilter::All => true,
                 FollowFilter::Live => self.is_followed_live(channel),
+                FollowFilter::Favorites => self.is_favorite(&channel.broadcaster_login),
                 FollowFilter::Offline => !self.is_followed_live(channel),
             })
             .cloned()
@@ -3258,6 +3752,7 @@ impl StreamHubApp {
             ui.weak(match self.followed_filter {
                 FollowFilter::All => "No hay canales seguidos.",
                 FollowFilter::Live => "Ninguno de tus seguidos está en directo ahora mismo.",
+                FollowFilter::Favorites => "No tienes canales marcados como favoritos en tus seguidos.",
                 FollowFilter::Offline => "Todos tus seguidos están en directo.",
             });
             return;
@@ -4063,6 +4558,17 @@ impl StreamHubApp {
                     ui.weak(
                         "El token se guarda en el Administrador de credenciales de Windows, nunca en config.json.",
                     );
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new("Puntos y Drops en tiempo real (Twitch TV)")
+                            .size(12.0)
+                            .strong()
+                            .color(p.text),
+                    );
+                    ui.add_space(4.0);
+                    self.device_auth_controls(ui, ctx, &p);
                 });
 
                 ui.add_space(10.0);
@@ -4084,6 +4590,12 @@ impl StreamHubApp {
                             updater::REPO_OWNER,
                             updater::REPO_NAME
                         ));
+                        let mode_label = if updater::is_installed_mode() {
+                            "Programa instalado"
+                        } else {
+                            "Modo portable"
+                        };
+                        ui.weak(format!("· {mode_label}"));
                     });
                     ui.add_space(4.0);
                     if ui
@@ -6565,14 +7077,192 @@ impl StreamHubApp {
         }
     }
 
-    /// Starts the background channel points service automatically (no manual steps).
-    fn ensure_mining_started(&mut self) {
-        if self.mining_running || !self.has_creds() {
+    fn has_mining_creds(&self) -> bool {
+        self.mining_token.is_some() || self.has_creds()
+    }
+
+    fn start_device_auth(&mut self) {
+        self.cancel_device_auth();
+        let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        gql::spawn_device_auth(tx, Arc::clone(&stop));
+        self.device_auth = Some(DeviceAuthUi {
+            rx,
+            stop,
+            prompt: None,
+            error: None,
+        });
+        self.set_toast("Solicitando código de dispositivo a Twitch...");
+    }
+
+    fn cancel_device_auth(&mut self) {
+        if let Some(auth) = self.device_auth.take() {
+            auth.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn disconnect_mining_token(&mut self) {
+        let _ = config::delete_mining_token();
+        self.mining_token = None;
+        self.stop_mining_internal();
+        if self.has_creds() {
+            self.ensure_mining_started();
+        }
+        self.set_toast("Token de tiempo real eliminado");
+    }
+
+    fn poll_device_auth(&mut self, ctx: &egui::Context) {
+        let mut received = Vec::new();
+        if let Some(auth) = &self.device_auth {
+            while let Ok(ev) = auth.rx.try_recv() {
+                received.push(ev);
+            }
+        }
+        if received.is_empty() {
             return;
         }
-        let Some((client_id, token)) = self.credentials() else {
+        ctx.request_repaint();
+        for ev in received {
+            match ev {
+                gql::DeviceAuthEvent::Code(prompt) => {
+                    ctx.copy_text(prompt.user_code.clone());
+                    let uri = prompt.verification_uri.clone();
+                    if let Some(auth) = &mut self.device_auth {
+                        auth.prompt = Some(prompt);
+                        auth.error = None;
+                    }
+                    open_url(&uri);
+                    self.set_toast("Código copiado al portapapeles. Autorízalo en twitch.tv/activate");
+                }
+                gql::DeviceAuthEvent::Authorized(token) => {
+                    self.device_auth = None;
+                    match config::save_mining_token(&token) {
+                        Ok(()) => {
+                            self.mining_token = Some(token);
+                            self.stop_mining_internal();
+                            self.ensure_mining_started();
+                            self.mining_log
+                                .push("Cuenta vinculada para puntos/drops en tiempo real".into());
+                            self.set_toast("Puntos y Drops en tiempo real activados");
+                        }
+                        Err(err) => {
+                            self.set_toast(format!("No se pudo guardar el token: {err}"));
+                        }
+                    }
+                }
+                gql::DeviceAuthEvent::Failed(err) => {
+                    if let Some(auth) = &mut self.device_auth {
+                        auth.error = Some(err.clone());
+                    }
+                    self.set_toast(err);
+                }
+            }
+        }
+    }
+
+    fn device_auth_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        p: &theme::Palette,
+    ) {
+        if let Some(auth) = &self.device_auth {
+            let prompt = auth.prompt.clone();
+            let err = auth.error.clone();
+            if let Some(prompt) = prompt {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new("Código:")
+                            .size(11.5)
+                            .color(p.muted),
+                    );
+                    ui.label(
+                        egui::RichText::new(&prompt.user_code)
+                            .size(14.0)
+                            .strong()
+                            .monospace()
+                            .color(p.gold),
+                    );
+                    if ui.button("Copiar y abrir Twitch").clicked() {
+                        ctx.copy_text(prompt.user_code.clone());
+                        open_url(&prompt.verification_uri);
+                        self.set_toast("Código copiado. Pégalo en twitch.tv/activate");
+                    }
+                    if ui.button("Cancelar").clicked() {
+                        self.cancel_device_auth();
+                    }
+                });
+                ui.label(
+                    egui::RichText::new(
+                        "Esperando autorización en https://www.twitch.tv/activate...",
+                    )
+                    .size(10.5)
+                    .color(p.dim),
+                );
+            } else if let Some(err) = err {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(err).size(11.0).color(p.red));
+                    if ui.button("Reintentar").clicked() {
+                        self.start_device_auth();
+                    }
+                    if ui.button("Cerrar").clicked() {
+                        self.cancel_device_auth();
+                    }
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Solicitando código a Twitch...")
+                            .size(11.0)
+                            .color(p.muted),
+                    );
+                    if ui.button("Cancelar").clicked() {
+                        self.cancel_device_auth();
+                    }
+                });
+            }
+        } else if self.mining_token.is_some() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new("Token Twitch TV vinculado (cofres y drops en tiempo real)")
+                        .size(11.0)
+                        .color(p.green),
+                );
+                if ui.button("Desconectar").clicked() {
+                    self.disconnect_mining_token();
+                }
+            });
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                if icons::wide_button(ui, "Conectar tiempo real", Icon::Bolt, true, true, p)
+                    .clicked()
+                {
+                    self.start_device_auth();
+                }
+                ui.label(
+                    egui::RichText::new(
+                        "Autoriza Twitch TV en 1 paso para recibir cofres y drops al instante.",
+                    )
+                    .size(10.5)
+                    .color(p.dim),
+                );
+            });
+        }
+    }
+
+    /// Starts the background channel points service automatically (no manual steps).
+    fn ensure_mining_started(&mut self) {
+        if self.mining_running || !self.has_mining_creds() {
+            return;
+        }
+        let (active_token, first_party) = if let Some(tv_token) = self.mining_token.clone() {
+            (tv_token, true)
+        } else if let Some((_, token)) = self.credentials() {
+            (token, false)
+        } else {
             return;
         };
+        let helix_creds = self.credentials();
         self.stop_mining_internal();
         let (mining_tx, commands) = mpsc::channel();
         self.mining_tx = mining_tx;
@@ -6580,8 +7270,11 @@ impl StreamHubApp {
         self.mining_stop = Some(Arc::clone(&stop));
         let events = self.mining_events_tx.clone();
         self.mining_running = true;
-        self.mining_log
-            .push("Puntos de canal activos automáticamente".into());
+        self.mining_log.push(if first_party {
+            "Puntos de canal activos (modo tiempo real Twitch TV)".into()
+        } else {
+            "Puntos de canal activos automáticamente".into()
+        });
 
         // Re-register any currently playing channels so heartbeats start right away.
         if let Some(channel) = self.embedded_channel.clone() {
@@ -6599,11 +7292,23 @@ impl StreamHubApp {
         std::thread::Builder::new()
             .name("mining-boot".into())
             .spawn(move || {
-                let user_id = TwitchClient::new(&client_id, &token)
-                    .ok()
-                    .and_then(|client| client.get_me().ok().flatten())
-                    .map(|user| user.id)
-                    .unwrap_or_default();
+                let mut user_id = if first_party {
+                    gql::validate_token_user_id(&active_token).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                if user_id.is_empty() {
+                    if let Some((client_id, token)) = helix_creds {
+                        user_id = TwitchClient::new(&client_id, &token)
+                            .ok()
+                            .and_then(|client| client.get_me().ok().flatten())
+                            .map(|user| user.id)
+                            .unwrap_or_default();
+                    }
+                }
+                if user_id.is_empty() {
+                    user_id = gql::validate_token_user_id(&active_token).unwrap_or_default();
+                }
                 if stop.load(std::sync::atomic::Ordering::Relaxed) {
                     return;
                 }
@@ -6613,14 +7318,14 @@ impl StreamHubApp {
                     ));
                     return;
                 }
-                let _ = mining::spawn(token, user_id, events, commands, stop);
+                let _ = mining::spawn(active_token, user_id, first_party, events, commands, stop);
             })
             .ok();
     }
 
     fn start_mining(&mut self, _ctx: &egui::Context) {
-        if !self.has_creds() {
-            self.set_toast("Configura el Client ID y el token para usar los puntos de canal");
+        if !self.has_mining_creds() {
+            self.set_toast("Configura tus credenciales o conecta Twitch TV para usar los puntos");
             return;
         }
         self.ensure_mining_started();
@@ -6628,7 +7333,7 @@ impl StreamHubApp {
 
     fn mining_watch(&mut self, channel: &str) {
         let key = channel.trim().trim_start_matches('#').to_lowercase();
-        if key.is_empty() || !self.has_creds() {
+        if key.is_empty() || !self.has_mining_creds() {
             return;
         }
         self.ensure_mining_started();
@@ -6650,7 +7355,7 @@ impl StreamHubApp {
 
     fn mining_refresh_channel(&mut self, channel: &str) {
         let key = channel.trim().trim_start_matches('#').to_lowercase();
-        if key.is_empty() || !self.has_creds() {
+        if key.is_empty() || !self.has_mining_creds() {
             return;
         }
         self.ensure_mining_started();
@@ -6664,6 +7369,7 @@ impl StreamHubApp {
         let _ = self.mining_tx.send(mining::Command::Stop);
         self.mining_running = false;
         self.mining_connected = false;
+        self.mining_pubsub_unavailable = false;
         self.mining_auth_error = None;
     }
 
@@ -6680,13 +7386,23 @@ impl StreamHubApp {
                 self.mining_connected = connected;
                 if connected {
                     self.mining_auth_error = None;
+                    self.mining_pubsub_unavailable = false;
                 }
                 if changed {
                     self.mining_log.push(if connected {
-                        "Conectado a PubSub".into()
+                        "Conectado a PubSub (tiempo real)".into()
                     } else {
                         "PubSub desconectado".into()
                     });
+                }
+            }
+            mining::Event::PubSubUnavailable => {
+                self.mining_connected = false;
+                if !self.mining_pubsub_unavailable {
+                    self.mining_pubsub_unavailable = true;
+                    self.mining_log.push(
+                        "PubSub no disponible; respaldo GQL cada 90s + heartbeats activos.".into(),
+                    );
                 }
             }
             mining::Event::PubSubAuthRejected(err) => {
@@ -6694,7 +7410,7 @@ impl StreamHubApp {
                 if self.mining_auth_error.as_deref() != Some(err.as_str()) {
                     self.mining_auth_error = Some(err);
                     self.mining_log.push(
-                        "PubSub rechazó el token (ERR_BADAUTH: requiere auth-token web de twitch.tv). Los heartbeats de visualización siguen activos.".into(),
+                        "PubSub rechazó el token (ERR_BADAUTH). Usa 'Conectar tiempo real' para cofres al instante; respaldo GQL 90s activo.".into(),
                     );
                 }
             }
@@ -6785,7 +7501,17 @@ impl StreamHubApp {
                 ));
             }
             mining::Event::DropClaim { instance, channel } => {
-                self.mining_log.push(format!("Drop reclamable en {channel} ({instance})"));
+                self.mining_log
+                    .push(format!("Drop listo en {channel} ({instance}), reclamando..."));
+            }
+            mining::Event::DropClaimed { instance, channel } => {
+                self.mining_log
+                    .push(format!("Drop reclamado automáticamente en {channel} ({instance})"));
+                self.set_toast(format!("Drop reclamado en {channel}"));
+            }
+            mining::Event::DropClaimFailed { channel, error } => {
+                self.mining_log
+                    .push(format!("No se pudo reclamar drop en {channel}: {error}"));
             }
         }
         const MAX_LOG: usize = 60;
@@ -6806,9 +7532,10 @@ impl StreamHubApp {
             .show(ui, |ui| {
                 let watching_any =
                     self.embedded_channel.is_some() || !self.running.is_empty();
+                let fallback_mode =
+                    self.mining_auth_error.is_some() || self.mining_pubsub_unavailable;
                 ui.horizontal(|ui| {
-                    let active_heartbeats =
-                        self.mining_running && self.mining_auth_error.is_some() && watching_any;
+                    let active_heartbeats = self.mining_running && fallback_mode && watching_any;
                     let dot = if self.mining_connected || active_heartbeats {
                         p.green
                     } else if self.mining_running {
@@ -6825,10 +7552,10 @@ impl StreamHubApp {
                     let status_text = if !self.mining_running {
                         "Puntos de canal: desactivado"
                     } else if self.mining_connected {
-                        "Puntos de canal: Conectado (PubSub)"
-                    } else if self.mining_auth_error.is_some() {
+                        "Puntos de canal: Tiempo real (PubSub)"
+                    } else if fallback_mode {
                         if watching_any {
-                            "Puntos de canal: Activo (heartbeats)"
+                            "Puntos de canal: Activo (heartbeats + respaldo 90s)"
                         } else {
                             "Puntos de canal: en espera (abre un stream)"
                         }
@@ -6853,6 +7580,10 @@ impl StreamHubApp {
                     });
                 });
                 ui.add_space(6.0);
+                if !self.mining_connected || self.device_auth.is_some() {
+                    self.device_auth_controls(ui, ctx, &p);
+                    ui.add_space(6.0);
+                }
 
                 let total: u64 = self.mining_points.values().sum();
                 ui.label(
@@ -7021,6 +7752,8 @@ impl eframe::App for StreamHubApp {
             any_event = true;
             self.handle_mining_event(event);
         }
+        // Device Code Flow para puntos/drops en tiempo real.
+        self.poll_device_auth(ctx);
         // 7TV en vivo.
         while let Ok(event) = self.sevent_rx.try_recv() {
             any_event = true;
@@ -7031,6 +7764,14 @@ impl eframe::App for StreamHubApp {
         }
         if let Some(release) = self.pending_auto_update.take() {
             self.spawn_update_download(ctx, release);
+        } else if self.cfg.auto_update
+            && self.last_update_check.elapsed() >= Duration::from_secs(2 * 3600)
+            && !matches!(
+                self.update_state,
+                UpdateState::Checking | UpdateState::Downloading(_) | UpdateState::Available(_)
+            )
+        {
+            self.spawn_update_check(ctx, true);
         }
 
         // Detectar reproductores que terminaron por sí solos.
@@ -7069,6 +7810,19 @@ impl eframe::App for StreamHubApp {
             player.poll(ctx);
         }
 
+        // Atajo global Ctrl+K para abrir/cerrar la paleta rápida (incluso escribiendo).
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::K)) {
+            self.quick_search_open = !self.quick_search_open;
+            if self.quick_search_open {
+                self.quick_search_focus = true;
+            }
+            ctx.request_repaint();
+        }
+        if self.quick_search_open && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.quick_search_open = false;
+            ctx.request_repaint();
+        }
+
         // Atajos de teclado globales (solo si ningún campo de texto tiene foco).
         let typing = ctx.egui_wants_keyboard_input();
         let no_mods = ctx.input(|i| !i.modifiers.any());
@@ -7080,17 +7834,26 @@ impl eframe::App for StreamHubApp {
                         ctx.request_repaint();
                     }
                     if ctx.input(|i| i.key_pressed(egui::Key::M)) {
+                        let snap = player.snapshot();
                         player.toggle_mute();
+                        self.cfg.embedded_muted = !snap.muted;
+                        let _ = self.cfg.save();
                         ctx.request_repaint();
                     }
                     if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
                         let snap = player.snapshot();
-                        player.set_volume(snap.volume.saturating_add(5));
+                        let vol = snap.volume.saturating_add(5).clamp(0, 100);
+                        player.set_volume(vol);
+                        self.cfg.embedded_volume = vol;
+                        self.cfg.embedded_muted = false;
                         ctx.request_repaint();
                     }
                     if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
                         let snap = player.snapshot();
-                        player.set_volume(snap.volume.saturating_sub(5));
+                        let vol = snap.volume.saturating_sub(5).clamp(0, 100);
+                        player.set_volume(vol);
+                        self.cfg.embedded_volume = vol;
+                        self.cfg.embedded_muted = false;
                         ctx.request_repaint();
                     }
                     if ctx.input(|i| i.key_pressed(egui::Key::F)) {
@@ -7099,19 +7862,67 @@ impl eframe::App for StreamHubApp {
                     }
                 }
             }
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.chat_panel {
-                self.chat_panel = false;
-                ctx.request_repaint();
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                let fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                if fs {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                } else if self.emote_picker || self.chat_settings_open {
+                    self.emote_picker = false;
+                    self.chat_settings_open = false;
+                    ctx.request_repaint();
+                } else if self.chat_panel {
+                    self.chat_panel = false;
+                    ctx.request_repaint();
+                }
             }
         }
 
-        // Repintar inmediatamente solo si llegaron eventos; el reproductor
-        // integrado (callback de libmpv), el toast (40ms) y las animaciones
-        // ya programan sus propios repintados bajo demanda.
+        // Repintar inmediatamente solo si llegaron eventos; si estamos en reposo,
+        // despertar únicamente cuando venza el siguiente temporizador activo.
         if any_event {
             ctx.request_repaint();
         } else {
-            ctx.request_repaint_after(Duration::from_millis(500));
+            let mut next_wake: Option<Duration> = None;
+            let mut schedule = |d: Duration| {
+                let d = d.max(Duration::from_millis(100));
+                next_wake = Some(match next_wake {
+                    Some(cur) => cur.min(d),
+                    None => d,
+                });
+            };
+            if self.chat_thread.is_some()
+                || !self.sevent_stops.is_empty()
+                || self.device_auth.is_some()
+            {
+                schedule(Duration::from_millis(350));
+            }
+            if self.mining_running {
+                schedule(Duration::from_secs(2));
+            }
+            if self.logs_open {
+                let rem = Duration::from_millis(900).saturating_sub(self.logs_updated.elapsed());
+                schedule(rem);
+            }
+            if !self.running.is_empty() {
+                schedule(Duration::from_secs(1));
+            }
+            if self.has_creds()
+                && !self.busy_live
+                && (!self.queue.is_empty()
+                    || !self.cfg.favorites.is_empty()
+                    || !self.followed.is_empty())
+            {
+                let rem = Duration::from_secs(60).saturating_sub(self.last_live_refresh.elapsed());
+                schedule(rem);
+            }
+            if self.cfg.auto_update {
+                let rem =
+                    Duration::from_secs(2 * 3600).saturating_sub(self.last_update_check.elapsed());
+                schedule(rem);
+            }
+            if let Some(wait) = next_wake {
+                ctx.request_repaint_after(wait);
+            }
         }
     }
 
@@ -7124,7 +7935,6 @@ impl eframe::App for StreamHubApp {
         self.images.poll(&ctx);
         self.top_bar(ui, &ctx);
         self.bottom_bar(ui);
-        self.side_bar(ui, &ctx);
         self.chat_panel(ui, &ctx);
         // Transición de pestañas: fade + pequeño deslizamiento al entrar.
         if self.tab != self.last_tab {
@@ -7156,14 +7966,15 @@ impl eframe::App for StreamHubApp {
                     Tab::Settings => self.tab_settings(ui, &ctx),
                 }
             });
+        self.quick_search_overlay(&ctx);
         self.logs_window(&ctx);
         self.toast_overlay(&ctx);
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
         self.save_state();
         let _ = self.cfg.save();
-        self.shutdown();
+        self.shutdown_with_gl(gl);
     }
 }
 

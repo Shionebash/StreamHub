@@ -111,10 +111,20 @@ pub struct Config {
     /// Descargar e instalar automáticamente nuevas versiones de GitHub Releases.
     #[serde(default = "default_true")]
     pub auto_update: bool,
+    /// Volumen del reproductor integrado (0-100).
+    #[serde(default = "default_volume")]
+    pub embedded_volume: i64,
+    /// Estado de silencio del reproductor integrado.
+    #[serde(default)]
+    pub embedded_muted: bool,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_volume() -> i64 {
+    70
 }
 
 impl Default for Config {
@@ -149,6 +159,8 @@ impl Default for Config {
             compact: false,
             custom_colors: crate::theme::CustomColors::default(),
             auto_update: true,
+            embedded_volume: 70,
+            embedded_muted: false,
         }
     }
 }
@@ -189,12 +201,8 @@ pub fn sanitize_name(value: &str) -> String {
 impl Config {
     pub fn load() -> Self {
         let path = config_path();
-        if path.exists() {
-            if let Ok(text) = fs::read_to_string(&path) {
-                if let Ok(cfg) = serde_json::from_str::<Config>(text.trim_start_matches('\u{feff}')) {
-                    return cfg;
-                }
-            }
+        if let Some(cfg) = Self::load_from_path(&path) {
+            return cfg;
         }
         // Migración: si existe config.json en el directorio de trabajo, importar lo básico.
         if let Some(legacy) = read_legacy_config() {
@@ -211,6 +219,21 @@ impl Config {
         let cfg = Config::default();
         let _ = cfg.save();
         cfg
+    }
+
+    fn load_from_path(path: &std::path::Path) -> Option<Self> {
+        if !path.exists() {
+            return None;
+        }
+        if let Ok(text) = fs::read_to_string(path) {
+            if let Ok(cfg) = serde_json::from_str::<Config>(text.trim_start_matches('\u{feff}')) {
+                return Some(cfg);
+            }
+        }
+        // Preserve corrupt config before falling back to defaults so user settings are not lost.
+        let backup = path.with_extension("json.corrupt.bak");
+        let _ = fs::copy(path, &backup);
+        None
     }
 
     pub fn save(&self) -> Result<()> {
@@ -292,7 +315,10 @@ fn read_legacy_config() -> Option<serde_json::Value> {
 
 // El token vive en el Administrador de credenciales de Windows con el mismo
 // formato que usaba la app Python (`StreamHub` / `oauth_token`).
-pub use crate::credentials::{delete_token, load_token, save_token};
+pub use crate::credentials::{
+    delete_mining_token, delete_token, load_mining_token, load_token, save_mining_token,
+    save_token,
+};
 
 pub fn parse_hex_color(hex: &str) -> Option<egui::Color32> {
     let hex = hex.trim().trim_start_matches('#');
@@ -314,4 +340,35 @@ pub fn color_to_hex(color: egui::Color32) -> String {
 
 pub fn accent_color(hex: &str) -> egui::Color32 {
     parse_hex_color(hex).unwrap_or(egui::Color32::from_rgb(255, 143, 171))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backs_up_corrupt_config_before_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "streamhub-cfg-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        fs::write(&path, "{ invalid json").unwrap();
+
+        assert!(Config::load_from_path(&path).is_none());
+        let backup = path.with_extension("json.corrupt.bak");
+        assert!(backup.exists());
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "{ invalid json");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loads_valid_config_with_default_volume() {
+        let cfg: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(cfg.embedded_volume, 70);
+        assert!(!cfg.embedded_muted);
+    }
 }

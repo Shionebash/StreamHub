@@ -146,13 +146,17 @@ pub fn spawn(
                         ))
                     };
                     let (mut incoming, client) = Client::new(config);
-                    let _ = events.send(status_event(true));
 
                     // Vuelca los mensajes entrantes al canal de la interfaz.
                     let forwarder = {
                         let events = events.clone();
                         tokio::spawn(async move {
+                            let mut connected_sent = false;
                             while let Some(message) = incoming.recv().await {
+                                if !connected_sent {
+                                    connected_sent = true;
+                                    let _ = events.send(status_event(true));
+                                }
                                 if std::env::var("SH_DEBUG").is_ok() {
                                     use twitch_irc::message::AsRawIRC;
                                     let raw = message.source().as_raw_irc().to_string();
@@ -164,6 +168,9 @@ pub fn spawn(
                                         return;
                                     }
                                 }
+                            }
+                            if connected_sent {
+                                let _ = events.send(status_event(false));
                             }
                         })
                     };

@@ -16,6 +16,8 @@ use windows_sys::Win32::Security::Credentials::{
 
 const SERVICE: &str = "StreamHub";
 const USER: &str = "oauth_token";
+const SERVICE_MINING: &str = "StreamHub_Mining";
+const USER_MINING: &str = "mining_oauth_token";
 
 fn wide(value: &str) -> Vec<u16> {
     OsStr::new(value)
@@ -25,7 +27,35 @@ fn wide(value: &str) -> Vec<u16> {
 }
 
 pub fn load_token() -> Option<String> {
-    let target = wide(SERVICE);
+    load_secret(SERVICE)
+}
+
+pub fn save_token(token: &str) -> Result<()> {
+    save_secret(SERVICE, USER, token)
+}
+
+pub fn delete_token() -> Result<()> {
+    delete_secret(SERVICE)
+}
+
+/// Loads the optional first-party Twitch TV OAuth token used for real-time
+/// channel points / drops PubSub and GQL claims.
+pub fn load_mining_token() -> Option<String> {
+    load_secret(SERVICE_MINING)
+}
+
+/// Saves the first-party Twitch TV OAuth token in Windows Credential Manager.
+pub fn save_mining_token(token: &str) -> Result<()> {
+    save_secret(SERVICE_MINING, USER_MINING, token)
+}
+
+/// Deletes the stored first-party Twitch TV OAuth token.
+pub fn delete_mining_token() -> Result<()> {
+    delete_secret(SERVICE_MINING)
+}
+
+fn load_secret(service: &str) -> Option<String> {
+    let target = wide(service);
     let mut credential: *mut CREDENTIALW = std::ptr::null_mut();
     let ok = unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut credential) };
     if ok == 0 || credential.is_null() {
@@ -53,14 +83,14 @@ pub fn load_token() -> Option<String> {
     }
 }
 
-pub fn save_token(token: &str) -> Result<()> {
+fn save_secret(service: &str, user: &str, token: &str) -> Result<()> {
     let token = token.trim();
     if token.is_empty() {
         bail!("el token está vacío");
     }
 
-    let target = wide(SERVICE);
-    let username = wide(USER);
+    let target = wide(service);
+    let username = wide(user);
     let mut blob: Vec<u8> = token
         .encode_utf16()
         .flat_map(|unit| unit.to_le_bytes())
@@ -87,8 +117,8 @@ pub fn save_token(token: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn delete_token() -> Result<()> {
-    let target = wide(SERVICE);
+fn delete_secret(service: &str) -> Result<()> {
+    let target = wide(service);
     let ok = unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) };
     if ok == 0 {
         let error = std::io::Error::last_os_error();

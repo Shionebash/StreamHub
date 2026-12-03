@@ -1,9 +1,10 @@
 use crate::config::{self, Config, Player};
 use anyhow::{bail, Context, Result};
 use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -51,7 +52,7 @@ pub fn launch_at(
             .context("no se pudo obtener la URL de audio")?
     } else {
         let mut qualities = vec![quality.to_string()];
-        for q in ["720p60", "720p", "480p", "360p", "worst"] {
+        for q in ["best", "720p60", "720p", "480p", "360p", "worst"] {
             if !qualities.iter().any(|x| x == q) {
                 qualities.push(q.to_string());
             }
@@ -137,31 +138,111 @@ pub fn launch_at(
     })
 }
 
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Resolves the HLS URL in a single Streamlink invocation using comma-separated
+/// quality fallbacks, a temporary config file for the OAuth header (so the token
+/// is not exposed in process command-line arguments), and a 20s timeout.
 pub(crate) fn get_hls_url(
     streamlink: &Path,
     token: &str,
     source: &str,
     qualities: &[&str],
 ) -> Result<(String, String)> {
-    let mut last_error = String::new();
-    for quality in qualities {
-        let mut cmd = Command::new(streamlink);
-        cmd.arg("--stream-url");
-        if !token.is_empty() {
-            cmd.arg("--twitch-api-header")
-                .arg(format!("Authorization={token}"));
+    let quality_spec = if qualities.is_empty() {
+        "best,worst".to_string()
+    } else {
+        qualities.join(",")
+    };
+
+    let mut cmd = Command::new(streamlink);
+    cmd.arg("--stream-url");
+
+    let _cfg_guard = if !token.trim().is_empty() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let cfg_path = std::env::temp_dir().join(format!(
+            "streamhub-sl-{}-{nanos}.cfg",
+            std::process::id()
+        ));
+        let clean_token = token.replace(['\r', '\n'], "");
+        std::fs::write(&cfg_path, format!("twitch-api-header=Authorization={clean_token}\n"))
+            .context("no se pudo escribir la configuración temporal de Streamlink")?;
+        cmd.arg("--config").arg(&cfg_path);
+        Some(TempFileGuard(cfg_path))
+    } else {
+        None
+    };
+
+    cmd.arg(source)
+        .arg(&quality_spec)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let mut child = cmd.spawn().context("no se pudo ejecutar Streamlink")?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
         }
-        cmd.arg(source).arg(quality);
-        #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        let output = cmd.output().context("no se pudo ejecutar Streamlink")?;
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        if let Some(url) = stdout.lines().rev().find(|l| l.trim().starts_with("http")) {
-            return Ok((url.trim().to_string(), (*quality).to_string()));
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
         }
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        last_error = stderr.lines().last().unwrap_or("sin salida").to_string();
+        buf
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let timed_out = loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break false,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break true;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("error esperando a Streamlink: {err}");
+            }
+        }
+    };
+
+    let stdout_bytes = out_reader.join().unwrap_or_default();
+    let stderr_bytes = err_reader.join().unwrap_or_default();
+
+    if timed_out {
+        bail!("Streamlink tardó demasiado en responder (timeout 20s)");
     }
+
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    if let Some(url) = stdout.lines().rev().find(|l| l.trim().starts_with("http")) {
+        return Ok((url.trim().to_string(), quality_spec));
+    }
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
+    let last_error = stderr.lines().last().unwrap_or("sin salida").to_string();
     bail!("Streamlink no devolvió una URL ({last_error})")
 }
 

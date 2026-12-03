@@ -81,10 +81,35 @@ try {
         New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
         Copy-Item "target\release\streamhub.exe" "$stageDir\streamhub.exe"
         Copy-Item "libmpv\libmpv-2.dll" "$stageDir\libmpv-2.dll"
-        $zipPath = Join-Path $distDir "StreamHub-$tagVersion-windows-x64.zip"
+        $zipName = "StreamHub-$tagVersion-windows-x64.zip"
+        $zipPath = Join-Path $distDir $zipName
         if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
         Compress-Archive -Path "$stageDir\*" -DestinationPath $zipPath -Force
-        Write-Host "Packaged: $zipPath"
+        Write-Host "Packaged portable zip: $zipPath"
+
+        # Build Windows installer (Inno Setup 6)
+        $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
+        if (-not $iscc) {
+            $candidates = @(
+                (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe"),
+                "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+                "C:\Program Files\Inno Setup 6\ISCC.exe"
+            )
+            $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+        }
+        if (-not $iscc) {
+            throw "Inno Setup 6 (ISCC.exe) not found. Install it with: winget install --id JRSoftware.InnoSetup --exact --scope user"
+        }
+        $setupBaseName = "StreamHub-Setup-$tagVersion"
+        $setupName = "$setupBaseName.exe"
+        $setupPath = Join-Path $distDir $setupName
+        if (Test-Path $setupPath) { Remove-Item -Force $setupPath }
+        Write-Host "Building Windows installer ($setupName)..."
+        & $iscc "/DMyAppVersion=$cargoVersion" "/DMyOutputBaseFilename=$setupBaseName" (Join-Path $repoRoot "installer\streamhub.iss")
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path $setupPath)) {
+            throw "Inno Setup build failed for $setupName"
+        }
+        Write-Host "Packaged installer: $setupPath"
     }
 
     $gitExe = (Get-Command git -ErrorAction SilentlyContinue).Source
@@ -133,16 +158,14 @@ try {
                 $rel = Invoke-RestMethod -Method Post -Uri "$repoApi/releases" -Headers $headers -Body $body -ContentType 'application/json'
             }
             $uploadBase = ($rel.upload_url -replace '\{\?name,label\}$','')
-            $zipName = "StreamHub-$tagVersion-windows-x64.zip"
-            $exePath = Join-Path $repoRoot "target\release\streamhub.exe"
             foreach ($existing in $rel.assets) {
-                if ($existing.name -in @('streamhub.exe', $zipName)) {
+                if ($existing.name -in @('streamhub.exe', $zipName, $setupName)) {
                     Invoke-RestMethod -Method Delete -Uri $existing.url -Headers $headers | Out-Null
                 }
             }
             foreach ($asset in @(
-                @{ Path = $zipPath; Name = $zipName; Mime = 'application/zip' },
-                @{ Path = $exePath; Name = 'streamhub.exe'; Mime = 'application/octet-stream' }
+                @{ Path = $setupPath; Name = $setupName; Mime = 'application/vnd.microsoft.portable-executable' },
+                @{ Path = $zipPath; Name = $zipName; Mime = 'application/zip' }
             )) {
                 $uploadUrl = $uploadBase + '?name=' + [uri]::EscapeDataString($asset.Name)
                 $up = Invoke-RestMethod -Method Post -Uri $uploadUrl -Headers $headers -InFile $asset.Path -ContentType $asset.Mime

@@ -14,6 +14,7 @@ use crate::pubsub::{self, PubSubMessage};
 
 const WATCH_INTERVAL: Duration = Duration::from_secs(60);
 const INFO_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
+const FALLBACK_REFRESH_INTERVAL: Duration = Duration::from_secs(90);
 
 /// Bonus channel points chest available to claim.
 #[derive(Clone, Debug)]
@@ -28,6 +29,7 @@ pub struct Chest {
 #[derive(Clone, Debug)]
 pub enum Event {
     Connected(bool),
+    PubSubUnavailable,
     PubSubAuthRejected(String),
     Points {
         channel: String,
@@ -68,6 +70,14 @@ pub enum Event {
         instance: String,
         channel: String,
     },
+    DropClaimed {
+        instance: String,
+        channel: String,
+    },
+    DropClaimFailed {
+        channel: String,
+        error: String,
+    },
 }
 
 /// Commands sent from the UI to the background channel points worker.
@@ -105,24 +115,30 @@ struct WatchedState {
 pub fn spawn(
     token: String,
     user_id: String,
+    first_party: bool,
     events: Sender<Event>,
     commands: Receiver<Command>,
     stop: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("mining".into())
-        .spawn(move || run(token, user_id, events, commands, stop))
+        .spawn(move || run(token, user_id, first_party, events, commands, stop))
         .expect("failed to spawn channel points thread")
 }
 
 fn run(
     token: String,
     user_id: String,
+    first_party: bool,
     events: Sender<Event>,
     commands: Receiver<Command>,
     stop: Arc<AtomicBool>,
 ) {
-    let gql = GqlClient::new(&token).ok();
+    let gql = if first_party {
+        GqlClient::new_first_party(&token).ok()
+    } else {
+        GqlClient::new(&token).ok()
+    };
 
     let (tx, rx) = std::sync::mpsc::channel::<PubSubMessage>();
     let (status_tx, status_rx) = std::sync::mpsc::channel::<pubsub::Status>();
@@ -135,6 +151,7 @@ fn run(
     );
 
     let mut auto_claim = true;
+    let mut pubsub_connected = false;
     let mut watched: HashMap<String, WatchedState> = HashMap::new();
     let mut channel_ids: HashMap<String, String> = HashMap::new();
 
@@ -143,12 +160,19 @@ fn run(
         while let Ok(status) = status_rx.try_recv() {
             match status {
                 pubsub::Status::Connected => {
+                    pubsub_connected = true;
                     let _ = events.send(Event::Connected(true));
                 }
                 pubsub::Status::Disconnected => {
+                    pubsub_connected = false;
                     let _ = events.send(Event::Connected(false));
                 }
+                pubsub::Status::Unavailable => {
+                    pubsub_connected = false;
+                    let _ = events.send(Event::PubSubUnavailable);
+                }
                 pubsub::Status::AuthRejected(err) => {
+                    pubsub_connected = false;
                     let _ = events.send(Event::PubSubAuthRejected(err));
                 }
             }
@@ -165,13 +189,18 @@ fn run(
                     &channel_ids,
                 );
             } else if message.topic.starts_with("user-drop-events") {
-                handle_drops(&message.payload, &events);
+                handle_drops(&message.payload, &events, &gql, auto_claim);
             }
         }
 
         // Periodic minute-watched heartbeats for all actively watched channels.
         if let Some(client) = &gql {
             let now = Instant::now();
+            let context_interval = if pubsub_connected {
+                INFO_REFRESH_INTERVAL
+            } else {
+                FALLBACK_REFRESH_INTERVAL
+            };
             for (login, state) in watched.iter_mut() {
                 let due = state
                     .last_watch
@@ -202,7 +231,7 @@ fn run(
                 }
 
                 // Periodically resync context & catch any unclaimed chest missed by PubSub.
-                if now.duration_since(state.last_context_refresh) >= INFO_REFRESH_INTERVAL {
+                if now.duration_since(state.last_context_refresh) >= context_interval {
                     state.last_context_refresh = now;
                     refresh_channel_context(
                         client,
@@ -445,7 +474,12 @@ fn handle_points(
     }
 }
 
-fn handle_drops(payload: &Value, events: &Sender<Event>) {
+fn handle_drops(
+    payload: &Value,
+    events: &Sender<Event>,
+    gql: &Option<GqlClient>,
+    auto_claim: bool,
+) {
     let kind = payload.get("type").and_then(|value| value.as_str()).unwrap_or("");
     let Some(data) = payload.get("data") else { return };
     match kind {
@@ -486,7 +520,28 @@ fn handle_drops(payload: &Value, events: &Sender<Event>) {
                 .and_then(|value| value.as_str())
                 .unwrap_or_default()
                 .to_string();
-            let _ = events.send(Event::DropClaim { instance, channel });
+            let _ = events.send(Event::DropClaim {
+                instance: instance.clone(),
+                channel: channel.clone(),
+            });
+            if auto_claim && !instance.is_empty() {
+                if let Some(client) = gql {
+                    match client.claim_drop(&instance) {
+                        Ok(true) => {
+                            let _ = events.send(Event::DropClaimed { instance, channel });
+                        }
+                        Ok(false) => {
+                            let _ = events.send(Event::DropClaimFailed {
+                                channel,
+                                error: "Drop aún no elegible para reclamar".to_string(),
+                            });
+                        }
+                        Err(error) => {
+                            let _ = events.send(Event::DropClaimFailed { channel, error });
+                        }
+                    }
+                }
+            }
         }
         _ => {}
     }
