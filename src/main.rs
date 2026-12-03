@@ -26,9 +26,17 @@ use eframe::egui;
 fn main() -> eframe::Result {
     let mut cfg = config::Config::load();
     // Permite forzar el backend por entorno (lo usa el respaldo automático).
+    // Si la reproducción integrada está activada, siempre requiere `glow`.
     let renderer = match std::env::var("SH_RENDERER").ok().as_deref() {
         Some("glow") => config::RenderBackend::Glow,
         Some("wgpu") => config::RenderBackend::Wgpu,
+        _ if cfg.embedded => {
+            if cfg.renderer != config::RenderBackend::Glow {
+                cfg.renderer = config::RenderBackend::Glow;
+                let _ = cfg.save();
+            }
+            config::RenderBackend::Glow
+        }
         _ => cfg.renderer,
     };
     let result = run(renderer);

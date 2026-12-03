@@ -98,6 +98,7 @@ pub fn launch_at(
             c.arg("--loop-file=inf")
                 .arg("--no-config")
                 .arg(format!("--title={channel}"))
+                .arg(format!("--log-file={}", log_path.display()))
                 .arg("--force-window=yes")
                 .arg("--keep-open=no")
                 .arg("--volume=70")

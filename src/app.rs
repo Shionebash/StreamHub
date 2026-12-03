@@ -501,7 +501,11 @@ pub struct EmoteEntry {
 impl StreamHubApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let cfg = Config::load();
-        let renderer_active = cfg.renderer;
+        let renderer_active = if cc.gl.is_some() {
+            config::RenderBackend::Glow
+        } else {
+            config::RenderBackend::Wgpu
+        };
         let token = config::load_token().unwrap_or_default();
         let state = load_state();
         let (tx, rx) = mpsc::channel();
@@ -4416,6 +4420,9 @@ impl StreamHubApp {
                                     )
                                     .changed()
                                 {
+                                    if self.cfg.embedded {
+                                        self.cfg.renderer = config::RenderBackend::Glow;
+                                    }
                                     let _ = self.cfg.save();
                                 }
                                 if self.cfg.embedded
