@@ -1,6 +1,7 @@
 # Rust build artifacts
 /target/
 /dist/
+/deps/
 *.log
 *.bak
 *.tmp

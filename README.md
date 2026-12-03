@@ -16,10 +16,9 @@ It resolves Twitch HLS streams via Streamlink and plays them either directly ins
 
 ## Download & Run (Windows)
 
-1. Download the latest `StreamHub-v*-windows-x64.zip` from [GitHub Releases](https://github.com/Shionebash/StreamHub/releases).
-2. Extract the archive so `streamhub.exe` and `libmpv-2.dll` remain in the same folder.
-3. Make sure `streamlink` (and optionally `mpv` or `vlc`) is installed and available in `PATH`, or set their paths in **Settings**.
-4. Run `streamhub.exe` and configure your Twitch **Client ID** and **OAuth token** in **Settings**.
+1. Download the latest `StreamHub-Setup-v*.exe` installer (recommended) or `StreamHub-v*-windows-x64.zip` portable archive from [GitHub Releases](https://github.com/Shionebash/StreamHub/releases).
+2. Both packages already bundle **`libmpv`**, **`Streamlink`**, and **`mpv`** — no separate dependency installation is required.
+3. Run StreamHub and configure your Twitch **Client ID** and **OAuth token** in **Settings -> TWITCH API** (you can generate them at [twitchtokengenerator.com](https://twitchtokengenerator.com/) following the built-in mini-guide).
 
 ## Build from Source
 

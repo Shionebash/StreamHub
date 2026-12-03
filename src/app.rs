@@ -4559,6 +4559,121 @@ impl StreamHubApp {
                         "El token se guarda en el Administrador de credenciales de Windows, nunca en config.json.",
                     );
                     ui.add_space(8.0);
+                    const TOKEN_GEN_URL: &str = "https://twitchtokengenerator.com/";
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new("Obtener Client ID y Token:")
+                                .size(11.5)
+                                .strong()
+                                .color(p.text),
+                        );
+                        if ui.button("Abrir twitchtokengenerator.com ↗").clicked() {
+                            open_url(TOKEN_GEN_URL);
+                        }
+                        if ui.small_button("Copiar enlace").clicked() {
+                            ctx.copy_text(TOKEN_GEN_URL.to_string());
+                            self.set_toast("Enlace copiado: https://twitchtokengenerator.com/");
+                        }
+                    });
+                    ui.add_space(4.0);
+                    let guide_default_open =
+                        self.cfg.client_id.trim().is_empty() || self.token.trim().is_empty();
+                    egui::CollapsingHeader::new(
+                        egui::RichText::new("Miniguía: pasos y scopes recomendados")
+                            .size(11.5)
+                            .color(p.muted),
+                    )
+                    .id_salt("twitch_token_miniguide")
+                    .default_open(guide_default_open)
+                    .show(ui, |ui| {
+                        egui::Frame::new()
+                            .fill(p.surface2)
+                            .stroke(egui::Stroke::new(1.0, p.border))
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 5.0;
+                                ui.label(
+                                    egui::RichText::new(
+                                        "1. Abre https://twitchtokengenerator.com/ y elige \"Custom Scope Token\".",
+                                    )
+                                    .size(11.5)
+                                    .color(p.text),
+                                );
+                                ui.label(
+                                    egui::RichText::new(
+                                        "2. Activa los siguientes scopes recomendados:",
+                                    )
+                                    .size(11.5)
+                                    .color(p.text),
+                                );
+                                ui.indent("twitch_scopes_list", |ui| {
+                                    for (scope, desc, optional) in [
+                                        (
+                                            "user:read:follows",
+                                            "Ver tus canales seguidos en vivo.",
+                                            false,
+                                        ),
+                                        (
+                                            "chat:read",
+                                            "Leer el chat, insignias y emotes en directo.",
+                                            false,
+                                        ),
+                                        (
+                                            "chat:edit",
+                                            "Enviar mensajes y comandos (/me) en el chat.",
+                                            false,
+                                        ),
+                                        (
+                                            "whispers:read / whispers:edit",
+                                            "Leer y enviar susurros (/w) — opcional.",
+                                            true,
+                                        ),
+                                    ] {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(scope)
+                                                    .size(11.0)
+                                                    .monospace()
+                                                    .strong()
+                                                    .color(if optional {
+                                                        p.muted
+                                                    } else {
+                                                        p.accent
+                                                    }),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(format!("— {desc}"))
+                                                    .size(11.0)
+                                                    .color(p.muted),
+                                            );
+                                        });
+                                    }
+                                });
+                                ui.label(
+                                    egui::RichText::new(
+                                        "3. Pulsa \"Generate Token!\" y autoriza con tu cuenta de Twitch.",
+                                    )
+                                    .size(11.5)
+                                    .color(p.text),
+                                );
+                                ui.label(
+                                    egui::RichText::new(
+                                        "4. Copia el Client ID y el Access Token generados, pégalos arriba y pulsa Guardar.",
+                                    )
+                                    .size(11.5)
+                                    .color(p.text),
+                                );
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Consejo: pega solo el token sin el prefijo \"oauth:\" (si lo incluyes, StreamHub lo limpia automáticamente).",
+                                    )
+                                    .size(10.5)
+                                    .color(p.dim),
+                                );
+                            });
+                    });
+                    ui.add_space(8.0);
                     ui.separator();
                     ui.add_space(6.0);
                     ui.label(
@@ -7690,7 +7805,13 @@ impl StreamHubApp {
     // -- credenciales y herramientas ---------------------------------------
 
     fn save_token(&mut self) {
-        let token = self.token_edit.trim().to_string();
+        let raw = self.token_edit.trim();
+        let cleaned = if raw.len() >= 6 && raw[..6].eq_ignore_ascii_case("oauth:") {
+            raw[6..].trim()
+        } else {
+            raw
+        };
+        let token = cleaned.to_string();
         if token.is_empty() {
             self.set_toast("El token está vacío");
             return;

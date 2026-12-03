@@ -517,6 +517,14 @@ Copy-Item -LiteralPath $newExe.FullName -Destination '{exe_str}' -Force
 $newDll = Get-ChildItem -LiteralPath $extractDir -Recurse -Filter 'libmpv-2.dll' | Select-Object -First 1
 if ($null -ne $newDll) {{
     Copy-Item -LiteralPath $newDll.FullName -Destination (Join-Path '{dir_str}' 'libmpv-2.dll') -Force
+}}
+$newTools = Get-ChildItem -LiteralPath $extractDir -Recurse -Directory -Filter 'tools' | Select-Object -First 1
+if ($null -ne $newTools) {{
+    $destTools = Join-Path '{dir_str}' 'tools'
+    if (Test-Path -LiteralPath $destTools) {{
+        Remove-Item -LiteralPath $destTools -Recurse -Force -ErrorAction SilentlyContinue
+    }}
+    Copy-Item -LiteralPath $newTools.FullName -Destination $destTools -Recurse -Force
 }}"#
                     )
                 } else {

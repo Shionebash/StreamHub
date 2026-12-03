@@ -46,12 +46,23 @@ RestartApplications=no
 Name: "spanish"; MessagesFile: "compiler:Languages\Spanish.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
+[Types]
+Name: "full"; Description: "Instalación completa (StreamHub + Streamlink + mpv)"
+Name: "compact"; Description: "Instalación compacta (StreamHub + Streamlink)"
+Name: "custom"; Description: "Instalación personalizada"; Flags: iscustom
+
+[Components]
+Name: "core"; Description: "StreamHub + libmpv + Streamlink (requerido)"; Types: full compact custom; Flags: fixed
+Name: "mpv"; Description: "mpv (reproductor externo y modo cuadrícula)"; Types: full
+
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
 [Files]
-Source: "..\target\release\streamhub.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\libmpv\libmpv-2.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\streamhub.exe"; DestDir: "{app}"; Components: core; Flags: ignoreversion
+Source: "..\libmpv\libmpv-2.dll"; DestDir: "{app}"; Components: core; Flags: ignoreversion
+Source: "..\deps\streamlink\*"; DestDir: "{app}\tools\streamlink"; Components: core; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\deps\mpv\*"; DestDir: "{app}\tools\mpv"; Components: mpv; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

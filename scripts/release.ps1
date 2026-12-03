@@ -75,22 +75,34 @@ try {
         cargo build --release
         if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed" }
 
+        Write-Host "Ensuring bundled runtime dependencies (Streamlink + mpv)..."
+        & (Join-Path $PSScriptRoot "fetch-deps.ps1")
+        if ($LASTEXITCODE -ne 0) { throw "fetch-deps.ps1 failed" }
+
         $distDir = Join-Path $repoRoot "dist"
         $stageDir = Join-Path $distDir "package"
         if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
         New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+        New-Item -ItemType Directory -Force -Path "$stageDir\tools" | Out-Null
         Copy-Item "target\release\streamhub.exe" "$stageDir\streamhub.exe"
         Copy-Item "libmpv\libmpv-2.dll" "$stageDir\libmpv-2.dll"
+        Copy-Item "deps\streamlink" "$stageDir\tools\streamlink" -Recurse
+        if (Test-Path "deps\mpv") {
+            Copy-Item "deps\mpv" "$stageDir\tools\mpv" -Recurse
+        }
         $zipName = "StreamHub-$tagVersion-windows-x64.zip"
         $zipPath = Join-Path $distDir $zipName
         if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
         Compress-Archive -Path "$stageDir\*" -DestinationPath $zipPath -Force
         Write-Host "Packaged portable zip: $zipPath"
 
-        # Build Windows installer (Inno Setup 6)
+        # Build Windows installer (Inno Setup 6/7)
         $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
         if (-not $iscc) {
             $candidates = @(
+                (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 7\ISCC.exe"),
+                "C:\Program Files\Inno Setup 7\ISCC.exe",
+                "C:\Program Files (x86)\Inno Setup 7\ISCC.exe",
                 (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe"),
                 "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
                 "C:\Program Files\Inno Setup 6\ISCC.exe"
@@ -98,7 +110,7 @@ try {
             $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
         }
         if (-not $iscc) {
-            throw "Inno Setup 6 (ISCC.exe) not found. Install it with: winget install --id JRSoftware.InnoSetup --exact --scope user"
+            throw "Inno Setup (ISCC.exe) not found. Install it with: winget install --id JRSoftware.InnoSetup --exact --scope user"
         }
         $setupBaseName = "StreamHub-Setup-$tagVersion"
         $setupName = "$setupBaseName.exe"

@@ -30,6 +30,12 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked
 
+      - name: Fetch bundled runtime dependencies (Streamlink + mpv)
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: .\scripts\fetch-deps.ps1
+
       - name: Package Windows installer and portable archive
         shell: pwsh
         run: |
@@ -37,22 +43,32 @@ jobs:
           $cargoContent = Get-Content -Raw -Path "Cargo.toml"
           $appVersion = if ($cargoContent -match '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"') { $Matches[1] } else { $tag.TrimStart('v', 'V') }
           $stage = "dist/package"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          New-Item -ItemType Directory -Force -Path "$stage/tools" | Out-Null
           Copy-Item "target/release/streamhub.exe" "$stage/streamhub.exe"
           Copy-Item "libmpv/libmpv-2.dll" "$stage/libmpv-2.dll"
+          Copy-Item "deps/streamlink" "$stage/tools/streamlink" -Recurse
+          if (Test-Path "deps/mpv") {
+            Copy-Item "deps/mpv" "$stage/tools/mpv" -Recurse
+          }
           $zipName = "StreamHub-$tag-windows-x64.zip"
           Compress-Archive -Path "$stage/*" -DestinationPath "dist/$zipName" -Force
 
           $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
           if (-not $iscc) {
             $iscc = @(
+              "C:\Program Files\Inno Setup 7\ISCC.exe",
+              "C:\Program Files (x86)\Inno Setup 7\ISCC.exe",
               "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
               "C:\Program Files\Inno Setup 6\ISCC.exe"
             ) | Where-Object { Test-Path $_ } | Select-Object -First 1
           }
           if (-not $iscc) {
             choco install innosetup -y
-            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            $iscc = @(
+              "C:\Program Files\Inno Setup 7\ISCC.exe",
+              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+              "C:\Program Files\Inno Setup 6\ISCC.exe"
+            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
           }
           $setupBase = "StreamHub-Setup-$tag"
           & $iscc "/DMyAppVersion=$appVersion" "/DMyOutputBaseFilename=$setupBase" "installer\streamhub.iss"

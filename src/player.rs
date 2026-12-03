@@ -268,6 +268,14 @@ pub fn resolve_tool(configured: &str, fallback: &str, hint: &str) -> Result<Path
             }
             bail!("no existe '{}': {hint}", path.display());
         }
+    }
+    // Prefer bundled tools shipped next to `streamhub.exe` when using the default tool name.
+    if configured.is_empty() || configured.eq_ignore_ascii_case(fallback) {
+        if let Some(found) = bundled_location(fallback) {
+            return Ok(fix_vlc_wrapper(found));
+        }
+    }
+    if !configured.is_empty() {
         if let Ok(found) = which::which(configured) {
             return Ok(fix_vlc_wrapper(found));
         }
@@ -279,6 +287,35 @@ pub fn resolve_tool(configured: &str, fallback: &str, hint: &str) -> Result<Path
         return Ok(fix_vlc_wrapper(found));
     }
     bail!("no se encontró '{fallback}': {hint}")
+}
+
+fn bundled_location(tool: &str) -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    bundled_candidates_in(&exe_dir, tool)
+        .into_iter()
+        .find(|p| p.exists())
+}
+
+fn bundled_candidates_in(base_dir: &Path, tool: &str) -> Vec<PathBuf> {
+    match tool {
+        "streamlink" => vec![
+            base_dir.join(r"tools\streamlink\bin\streamlink.exe"),
+            base_dir.join(r"tools\streamlink\streamlink.exe"),
+            base_dir.join(r"streamlink\bin\streamlink.exe"),
+            base_dir.join("streamlink.exe"),
+        ],
+        "mpv" => vec![
+            base_dir.join(r"tools\mpv\mpv.exe"),
+            base_dir.join(r"mpv\mpv.exe"),
+            base_dir.join("mpv.exe"),
+        ],
+        "ffmpeg" => vec![
+            base_dir.join(r"tools\ffmpeg\bin\ffmpeg.exe"),
+            base_dir.join(r"tools\ffmpeg\ffmpeg.exe"),
+            base_dir.join("ffmpeg.exe"),
+        ],
+        _ => Vec::new(),
+    }
 }
 
 fn fix_vlc_wrapper(path: PathBuf) -> PathBuf {
@@ -318,7 +355,9 @@ fn common_location(tool: &str) -> Option<PathBuf> {
                     candidates.push(parent.join(r".venv\Scripts\streamlink.exe"));
                 }
             }
+            candidates.push(PathBuf::from(r"C:\Program Files\Streamlink\bin\streamlink.exe"));
             if let Ok(local) = std::env::var("LOCALAPPDATA") {
+                candidates.push(PathBuf::from(&local).join(r"Programs\Streamlink\bin\streamlink.exe"));
                 candidates.push(PathBuf::from(&local).join(r"Programs\Streamlink\streamlink.exe"));
             }
         }
@@ -353,4 +392,18 @@ pub fn read_tail(path: &Path, lines: usize) -> String {
     let all: Vec<&str> = text.lines().collect();
     let start = all.len().saturating_sub(lines);
     all[start..].join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_candidates_include_tools_dir() {
+        let base = Path::new(r"C:\Apps\StreamHub");
+        let sl = bundled_candidates_in(base, "streamlink");
+        assert!(sl.contains(&base.join(r"tools\streamlink\bin\streamlink.exe")));
+        let mpv = bundled_candidates_in(base, "mpv");
+        assert!(mpv.contains(&base.join(r"tools\mpv\mpv.exe")));
+    }
 }
