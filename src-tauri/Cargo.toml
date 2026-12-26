@@ -1,6 +1,6 @@
 [package]
 name = "streamhub"
-version = "1.7.0"
+version = "2.0.0"
 edition = "2021"
 description = "Native Twitch multistream desktop client for Windows (Tauri v2 + Svelte 5 + libmpv)"
 license = "MIT"
