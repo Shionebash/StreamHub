@@ -1,0 +1,41 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "StreamHub",
+  "version": "1.7.0",
+  "identifier": "com.streamhub.app",
+  "build": {
+    "beforeDevCommand": "pnpm --dir ui dev",
+    "beforeBuildCommand": "pnpm --dir ui build",
+    "devUrl": "http://localhost:1420",
+    "frontendDist": "../ui/dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "StreamHub",
+        "width": 1100,
+        "height": 720,
+        "minWidth": 820,
+        "minHeight": 520,
+        "resizable": true,
+        "decorations": true,
+        "transparent": false,
+        "center": true,
+        "browserExtensionsEnabled": false,
+        "additionalBrowserArgs": "--disable-gpu --disable-gpu-compositing --renderer-process-limit=1 --disable-background-networking --disable-component-update --disable-default-apps --disable-domain-reliability --disable-extensions --disable-sync --disable-breakpad --metrics-recording-only --no-first-run --disk-cache-size=10485760 --media-cache-size=1 --js-flags=--max-old-space-size=96 --disable-features=AudioServiceOutOfProcess,BackForwardCache,SpareRendererForSitePerProcess,Translate,OptimizationHints,MediaRouter,AutofillServerCommunication,msSmartScreenProtection,msEdgeMouseGestureEnabled,msWebOOUI,msPdfOOUI,InterestFeedContentSuggestions,CalculateNativeWinOcclusion"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' sh-emote: http://sh-emote.localhost https://sh-emote.localhost https://*.jtvnw.net https://*.twitch.tv https://cdn.7tv.app https://cdn.betterttv.net https://cdn.frankerfacez.com https://static-cdn.jtvnw.net data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/icon.ico",
+      "icons/icon.png"
+    ]
+  }
+}

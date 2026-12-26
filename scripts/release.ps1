@@ -19,7 +19,9 @@ param(
 $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$cargoToml = Join-Path $repoRoot "Cargo.toml"
+$cargoToml = Join-Path $repoRoot "src-tauri\Cargo.toml"
+$tauriConf = Join-Path $repoRoot "src-tauri\tauri.conf.json"
+$uiPackageJson = Join-Path $repoRoot "ui\package.json"
 
 if (-not (Test-Path $cargoToml)) {
     throw "Cargo.toml not found at $cargoToml"
@@ -62,11 +64,38 @@ $updated = [regex]::Replace(
     "version = `"$cargoVersion`"",
     1
 )
-Set-Content -Path $cargoToml -Value $updated -NoNewline -Encoding UTF8
+$utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+[System.IO.File]::WriteAllText($cargoToml, $updated, $utf8NoBom)
+if (Test-Path $tauriConf) {
+    $confContent = Get-Content -Raw -Path $tauriConf
+    $confUpdated = [regex]::Replace(
+        $confContent,
+        '"version"\s*:\s*"\d+\.\d+\.\d+"',
+        "`"version`": `"$cargoVersion`"",
+        1
+    )
+    [System.IO.File]::WriteAllText($tauriConf, $confUpdated, $utf8NoBom)
+}
+if (Test-Path $uiPackageJson) {
+    $pkgContent = Get-Content -Raw -Path $uiPackageJson
+    $pkgUpdated = [regex]::Replace(
+        $pkgContent,
+        '"version"\s*:\s*"\d+\.\d+\.\d+"',
+        "`"version`": `"$cargoVersion`"",
+        1
+    )
+    [System.IO.File]::WriteAllText($uiPackageJson, $pkgUpdated, $utf8NoBom)
+}
 
 Push-Location $repoRoot
 try {
     if (-not $SkipBuild) {
+        Write-Host "Checking and building Svelte 5 frontend..."
+        pnpm --dir ui check
+        if ($LASTEXITCODE -ne 0) { throw "pnpm check failed" }
+        pnpm --dir ui build
+        if ($LASTEXITCODE -ne 0) { throw "pnpm build failed" }
+
         Write-Host "Running cargo test..."
         cargo test
         if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
@@ -133,7 +162,7 @@ try {
         return
     }
 
-    & $gitExe add Cargo.toml Cargo.lock
+    & $gitExe add Cargo.toml Cargo.lock src-tauri/Cargo.toml src-tauri/tauri.conf.json ui/package.json
     $hasStaged = (& $gitExe diff --cached --name-only)
     if ($hasStaged) {
         & $gitExe commit -m "Release $tagVersion"

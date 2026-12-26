@@ -1,0 +1,51 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-25T19:25:00Z",
+  "title": "Design System: StreamHub",
+  "extensions": {
+    "visualWorld": "Broadcast Timetable (Bangumi)",
+    "seedReference": "seed:55f11124d68301ad",
+    "colorMeta": {
+      "cobalt-rail": { "role": "rail", "displayName": "Cobalt Rail (Dark)", "canonical": "#101b2e" },
+      "cobalt-rail-light-mode": { "role": "rail", "displayName": "Cobalt Rail (Light Mode)", "canonical": "#142038" },
+      "slate-ink": { "role": "background", "displayName": "Slate Ink", "canonical": "#0c1018" },
+      "archival-paper": { "role": "background", "displayName": "Archival Paper", "canonical": "#f4f2ec" },
+      "electric-cobalt": { "role": "primary", "displayName": "Electric Cobalt", "canonical": "#3b82f6" },
+      "electric-cobalt-light": { "role": "primary", "displayName": "Electric Cobalt (Light)", "canonical": "#1d4ed8" },
+      "signal-vermilion": { "role": "live", "displayName": "Signal Vermilion", "canonical": "#e8452c" },
+      "signal-vermilion-light": { "role": "live", "displayName": "Signal Vermilion (Light)", "canonical": "#c8321c" },
+      "mint-status": { "role": "status", "displayName": "Mint Status", "canonical": "#34d399" },
+      "amber-points": { "role": "accent-points", "displayName": "Amber Points", "canonical": "#fbbf24" }
+    },
+    "typographyMeta": {
+      "heading": { "displayName": "View Heading", "source": "C:/Windows/Fonts/SegUIVar.ttf", "fallback": "segoeui.ttf" },
+      "body": { "displayName": "UI Body", "source": "C:/Windows/Fonts/SegUIVar.ttf", "fallback": "segoeui.ttf" },
+      "mono": { "displayName": "Tabular Telemetry", "source": "C:/Windows/Fonts/CascadiaMono.ttf", "fallback": "consola.ttf" },
+      "cjk": { "displayName": "CJK Fallback", "candidates": ["YuGothR.ttc", "msyh.ttc", "malgun.ttf"] }
+    },
+    "elevation": {
+      "strategy": "flat-hairline",
+      "shadows": false,
+      "strokeWidthDefault": "1px",
+      "strokeWidthActive": "1.5px",
+      "surfaceSteps": ["bg", "surface", "surface2", "surface3"]
+    },
+    "motion": {
+      "controlHover": "120ms",
+      "tabFade": "140ms",
+      "segmentedSlide": "140ms",
+      "railCollapse": "180ms",
+      "toastEntrance": "180ms EaseOut",
+      "bounceAllowed": false
+    },
+    "layout": {
+      "railExpandedDefault": "218px",
+      "railResizeRange": "192px-280px",
+      "railCollapsed": "56px",
+      "topBarHeight": "44px",
+      "chatWidthDefault": "400px",
+      "chatWidthRange": "300px-52vw",
+      "centralPadding": "16px 12px"
+    }
+  }
+}

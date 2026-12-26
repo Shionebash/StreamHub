@@ -1,0 +1,111 @@
+/* Broadcast Timetable Design System Tokens
+ * Default palette: BroadcastDark (Slate Ink desk + committed Cobalt Rail).
+ * Runtime switching updates all custom properties on :root via applyThemeTokens().
+ */
+
+:root {
+  color-scheme: dark;
+
+  /* Committed Cobalt Rail (remains dark in both BroadcastDark and BroadcastLight) */
+  --rail-bg: #101b2e;
+  --rail-surface: #182742;
+  --rail-border: #1e2f4c;
+  --rail-text: #f1f5f9;
+  --rail-muted: #9fb3ce;
+  --rail-dim: #6b82a3;
+
+  /* Workspace Surfaces (Slate Ink) */
+  --bg: #0c1018;
+  --surface: #141b26;
+  --surface-2: #1c2535;
+  --surface-3: #253147;
+  --border: #253248;
+  --border-2: #374966;
+
+  /* Ink */
+  --text: #f1f5f9;
+  --muted: #a3b3c9;
+  --dim: #7587a1;
+
+  /* Primary & Semantic */
+  --accent: #3b82f6;
+  --accent-weak: rgba(59, 130, 246, 0.125);
+  --accent-mid: rgba(59, 130, 246, 0.25);
+  --on-accent: #ffffff;
+
+  --red: #e8452c;
+  --red-weak: rgba(232, 69, 44, 0.14);
+  --green: #34d399;
+  --green-weak: rgba(52, 211, 153, 0.14);
+  --gold: #fbbf24;
+  --gold-weak: rgba(251, 191, 36, 0.14);
+  --blue: #60a5fa;
+
+  /* Translucent overlays & modal backdrop */
+  --backdrop: rgba(4, 7, 13, 0.72);
+  --player-overlay: rgba(16, 27, 46, 0.89);
+
+  /* Typography */
+  --font-ui: "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", "Yu Gothic", "Microsoft YaHei", "Malgun Gothic", sans-serif;
+  --font-mono: "Cascadia Mono", Consolas, "Yu Gothic", "Microsoft YaHei", "Malgun Gothic", monospace;
+
+  /* Shape scale */
+  --radius-tag: 5px;
+  --radius-chip: 6px;
+  --radius-control: 8px;
+  --radius-card: 10px;
+  --radius-window: 12px;
+
+  /* Spacing scale */
+  --space-xs: 4px;
+  --space-sm: 6px;
+  --space-md: 8px;
+  --space-lg: 12px;
+  --space-xl: 16px;
+
+  /* Layout dimensions */
+  --rail-width: 218px;
+  --rail-collapsed-width: 56px;
+  --topbar-height: 44px;
+  --chat-width: 300px;
+
+  /* Flat Broadcast Icon Theme fills (updated dynamically by applyThemeTokens) */
+  --icon-fill: #243d67;
+  --icon-fill-muted: #374153;
+  --icon-fill-accent: #294d86;
+  --icon-fill-live: #613032;
+  --icon-fill-gold: #5f5330;
+  --icon-fill-mint: #235651;
+  --rail-icon-fill: #223b66;
+  --rail-icon-fill-muted: #32435f;
+  --rail-icon-fill-accent: #274a84;
+  --rail-icon-fill-live: #5e3139;
+  --rail-icon-fill-gold: #5c5234;
+  --rail-icon-fill-mint: #205453;
+
+  /* Motion */
+  --ease-ui: cubic-bezier(0.2, 0, 0, 1);
+  --dur-fast: 90ms;
+  --dur-hover: 120ms;
+  --dur-state: 140ms;
+  --dur-panel: 180ms;
+
+  /* Layering */
+  --z-stage: 1;
+  --z-chrome: 20;
+  --z-popover: 50;
+  --z-modal: 100;
+  --z-toast: 200;
+}
+
+/* Compact density override */
+:root[data-compact="true"] {
+  --radius-card: 8px;
+  --space-lg: 10px;
+  --space-xl: 12px;
+}
+
+/* Helper utility for transparent video hole-punch when native HWND is mounted */
+:root[data-embedded-active="true"] .video-hole {
+  background: transparent;
+}
