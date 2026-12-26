@@ -188,6 +188,7 @@ pub fn spawn_download(
 
             let mut cmd = Command::new(&streamlink);
             cmd.arg("--force")
+                .arg("--webbrowser-headless=true")
                 .arg("--loglevel")
                 .arg("error")
                 .arg("-o")

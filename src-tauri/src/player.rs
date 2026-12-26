@@ -219,13 +219,52 @@ pub(crate) fn write_streamlink_auth_config(token: &str) -> Result<Option<TempFil
     Ok(Some(TempFileGuard(cfg_path)))
 }
 
-/// Resolves the HLS URL in a single Streamlink invocation using comma-separated
-/// quality fallbacks, a temporary config file for the OAuth header (so the token
-/// is not exposed in process command-line arguments), and a 20s timeout.
+fn streamlink_hls_args(
+    auth_cfg: Option<&Path>,
+    source: &str,
+    quality_spec: &str,
+) -> Vec<std::ffi::OsString> {
+    let mut args = vec![
+        std::ffi::OsString::from("--stream-url"),
+        std::ffi::OsString::from("--webbrowser-headless=true"),
+    ];
+    if let Some(cfg_path) = auth_cfg {
+        args.push(std::ffi::OsString::from("--config"));
+        args.push(cfg_path.as_os_str().to_os_string());
+    }
+    args.push(std::ffi::OsString::from(source));
+    args.push(std::ffi::OsString::from(quality_spec));
+    args
+}
+
+fn should_retry_with_auth(err_text: &str) -> bool {
+    let lower = err_text.to_lowercase();
+    let clearly_offline = lower.contains("no playable streams")
+        || lower.contains("not currently live")
+        || lower.contains("offline")
+        || lower.contains("404");
+    if clearly_offline {
+        return false;
+    }
+    lower.contains("unauthorized")
+        || lower.contains("authorization")
+        || lower.contains("forbidden")
+        || lower.contains("403")
+        || lower.contains("401")
+        || lower.contains("subscriber")
+        || lower.contains("restricted")
+        || lower.contains("private")
+}
+
+/// Resolves the HLS URL in a single anonymous Streamlink invocation using
+/// comma-separated quality fallbacks, headless webbrowser mode, and a 20s
+/// timeout.
 ///
-/// If an authenticated request fails due to an invalid/rejected OAuth token
-/// (common when a third-party Helix token is passed to Twitch's web GQL),
-/// retries once without the auth config so playback can still succeed.
+/// Tries anonymously first so a third-party Helix OAuth token does not get
+/// rejected by Twitch's web GQL and trigger Streamlink's `client-integrity`
+/// browser fallback unnecessarily. If playback fails with an auth/restriction
+/// error and a token is configured, retries once with a temporary Streamlink
+/// config file containing the OAuth header (never exposed on the command line).
 pub(crate) fn get_hls_url(
     streamlink: &Path,
     token: &str,
@@ -238,22 +277,32 @@ pub(crate) fn get_hls_url(
         qualities.join(",")
     };
 
-    let cfg_guard = write_streamlink_auth_config(token)?;
-    let auth_path = cfg_guard.as_ref().map(TempFileGuard::path);
-
-    match run_streamlink_hls(streamlink, auth_path, source, &quality_spec) {
+    match run_streamlink_hls(streamlink, None, source, &quality_spec) {
         Ok(url) => Ok((url, quality_spec)),
         Err(err) => {
-            if auth_path.is_some() {
-                let lower = format!("{err:#}").to_lowercase();
-                if lower.contains("unauthorized") || lower.contains("authorization") {
-                    let url = run_streamlink_hls(streamlink, None, source, &quality_spec)?;
-                    return Ok((url, quality_spec));
-                }
+            if format_streamlink_auth(token).is_some()
+                && should_retry_with_auth(&format!("{err:#}"))
+            {
+                let cfg_guard = write_streamlink_auth_config(token)?;
+                let auth_path = cfg_guard.as_ref().map(TempFileGuard::path);
+                let url = run_streamlink_hls(streamlink, auth_path, source, &quality_spec)?;
+                return Ok((url, quality_spec));
             }
             Err(err)
         }
     }
+}
+
+fn kill_process_tree(child: &mut Child) {
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &child.id().to_string()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn run_streamlink_hls(
@@ -263,14 +312,7 @@ fn run_streamlink_hls(
     quality_spec: &str,
 ) -> Result<String> {
     let mut cmd = Command::new(streamlink);
-    cmd.arg("--stream-url");
-
-    if let Some(cfg_path) = auth_cfg {
-        cmd.arg("--config").arg(cfg_path);
-    }
-
-    cmd.arg(source)
-        .arg(quality_spec)
+    cmd.args(streamlink_hls_args(auth_cfg, source, quality_spec))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -303,15 +345,13 @@ fn run_streamlink_hls(
             Ok(Some(_)) => break false,
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_process_tree(&mut child);
                     break true;
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
             Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_process_tree(&mut child);
                 bail!("error esperando a Streamlink: {err}");
             }
         }
@@ -340,15 +380,7 @@ fn run_streamlink_hls(
 }
 
 pub fn stop(stream: &mut RunningStream) {
-    #[cfg(windows)]
-    {
-        let _ = Command::new("taskkill")
-            .args(["/F", "/T", "/PID", &stream.child.id().to_string()])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-    }
-    let _ = stream.child.kill();
-    let _ = stream.child.wait();
+    kill_process_tree(&mut stream.child);
 }
 
 fn strip_matching_quotes(value: &str) -> &str {
@@ -830,5 +862,59 @@ mod tests {
         {
             assert!(resolved.is_ok(), "expected bundled streamlink to resolve: {resolved:?}");
         }
+    }
+
+    #[test]
+    fn streamlink_hls_args_uses_headless_and_optional_config() {
+        let to_strings = |args: Vec<std::ffi::OsString>| -> Vec<String> {
+            args.into_iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect()
+        };
+
+        let anon = to_strings(streamlink_hls_args(None, "twitch.tv/demo", "best,worst"));
+        assert_eq!(
+            anon,
+            vec![
+                "--stream-url",
+                "--webbrowser-headless=true",
+                "twitch.tv/demo",
+                "best,worst",
+            ]
+        );
+
+        let authed = to_strings(streamlink_hls_args(
+            Some(Path::new("auth.cfg")),
+            "twitch.tv/demo",
+            "720p,worst",
+        ));
+        assert_eq!(
+            authed,
+            vec![
+                "--stream-url",
+                "--webbrowser-headless=true",
+                "--config",
+                "auth.cfg",
+                "twitch.tv/demo",
+                "720p,worst",
+            ]
+        );
+    }
+
+    #[test]
+    fn should_retry_with_auth_distinguishes_offline_from_restricted() {
+        assert!(!should_retry_with_auth("error: No playable streams found on this URL"));
+        assert!(!should_retry_with_auth("Channel is not currently live"));
+        assert!(!should_retry_with_auth("Stream is offline"));
+        assert!(!should_retry_with_auth("404 Not Found"));
+        assert!(!should_retry_with_auth("404 unauthorized"));
+
+        assert!(should_retry_with_auth("error: Unauthorized"));
+        assert!(should_retry_with_auth("Authorization required"));
+        assert!(should_retry_with_auth("403 Forbidden"));
+        assert!(should_retry_with_auth("HTTP 401"));
+        assert!(should_retry_with_auth("This VOD is subscriber-only"));
+        assert!(should_retry_with_auth("Stream is restricted"));
+        assert!(should_retry_with_auth("Private video"));
     }
 }
