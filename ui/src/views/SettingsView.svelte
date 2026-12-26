@@ -127,6 +127,7 @@
 
   $effect(() => {
     if (appStore.initialized && !draftSynced) {
+      clientId = appStore.config.client_id || '';
       syncDraftFromConfig();
       draftSynced = true;
     }
@@ -203,12 +204,17 @@
     if (credsBusy) return;
     credsBusy = true;
     try {
-      await ipc.saveCredentials(clientId.trim(), oauthToken.trim());
-      appStore.hasCreds = Boolean(clientId.trim());
-      appStore.tokenMasked = Boolean(oauthToken.trim()) || appStore.tokenMasked;
+      const nextClientId = clientId.trim();
+      const nextToken = oauthToken.trim();
+      await ipc.saveCredentials(nextClientId, nextToken);
+      appStore.config = { ...appStore.config, client_id: nextClientId };
+      const hasToken = Boolean(nextToken) || appStore.tokenMasked;
+      appStore.tokenMasked = hasToken;
+      appStore.hasCreds = Boolean(nextClientId) && hasToken;
+      clientId = nextClientId;
       oauthToken = '';
       appStore.showToast('Credenciales guardadas', 'success');
-      void appStore.refreshLive();
+      if (appStore.hasCreds) void appStore.refreshLive();
     } catch (err) {
       appStore.showToast(
         `Error al guardar credenciales: ${err instanceof Error ? err.message : String(err)}`,
@@ -226,6 +232,7 @@
       await ipc.clearCredentials();
       clientId = '';
       oauthToken = '';
+      appStore.config = { ...appStore.config, client_id: '' };
       appStore.hasCreds = false;
       appStore.tokenMasked = false;
       appStore.myLogin = '';

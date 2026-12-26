@@ -4,6 +4,11 @@ use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+
+static SAVE_LOCK: Mutex<()> = Mutex::new(());
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -250,12 +255,19 @@ impl Config {
     }
 
     pub fn save(&self) -> Result<()> {
-        let path = config_path();
-        let tmp = path.with_extension("json.tmp");
+        self.save_to_path(&config_path())
+    }
+
+    pub(crate) fn save_to_path(&self, path: &std::path::Path) -> Result<()> {
+        let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let text = serde_json::to_string_pretty(self)?;
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
         fs::write(&tmp, text).with_context(|| format!("no se pudo escribir {}", tmp.display()))?;
-        fs::rename(&tmp, &path)
-            .with_context(|| format!("no se pudo mover {}", tmp.display()))?;
+        if let Err(err) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err).with_context(|| format!("no se pudo mover {}", tmp.display()));
+        }
         Ok(())
     }
 
@@ -432,6 +444,35 @@ mod tests {
         let kept = Config::load_from_path(&v1_path).unwrap();
         assert_eq!(kept.chat_width, 400.0);
         assert_eq!(kept.config_version, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saves_and_reloads_client_id_without_leaving_tmp_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "streamhub-cfg-save-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+
+        let cfg = Config {
+            client_id: "test-client-id-123".to_string(),
+            ..Config::default()
+        };
+        cfg.save_to_path(&path).unwrap();
+
+        let loaded = Config::load_from_path(&path).unwrap();
+        assert_eq!(loaded.client_id, "test-client-id-123");
+
+        let remaining: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(remaining.is_empty(), "expected no leftover .tmp files");
 
         let _ = fs::remove_dir_all(&dir);
     }

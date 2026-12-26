@@ -43,10 +43,18 @@ pub fn get_bootstrap(state: State<'_, AppState>) -> Result<BootstrapPayload, Str
     Ok(state.bootstrap_payload())
 }
 
+fn merge_config_preserving_credentials(current: &Config, mut incoming: Config) -> Config {
+    // Credentials are managed exclusively via save_credentials / clear_credentials.
+    incoming.client_id = current.client_id.clone();
+    incoming
+}
+
 #[tauri::command]
 pub fn save_config(state: State<'_, AppState>, config: Config) -> Result<(), String> {
-    config.save().map_err(|e| e.to_string())?;
-    state.lock().cfg = config;
+    let mut g = state.lock();
+    let next = merge_config_preserving_credentials(&g.cfg, config);
+    next.save().map_err(|e| e.to_string())?;
+    g.cfg = next;
     Ok(())
 }
 
@@ -85,20 +93,20 @@ pub fn save_credentials(
         config::save_token(&token).map_err(|e| e.to_string())?;
     }
 
-    let cfg = {
+    let (chat_tx, active_token, login) = {
         let mut g = state.lock();
-        g.cfg.client_id = client_id;
+        let mut next_cfg = g.cfg.clone();
+        next_cfg.client_id = client_id;
+        next_cfg.save().map_err(|e| e.to_string())?;
+        g.cfg = next_cfg;
         if !token.is_empty() {
-            g.token = token.clone();
+            g.token = token;
         }
-        g.cfg.clone()
+        (g.chat_tx.clone(), g.token.clone(), g.my_login.clone())
     };
-    cfg.save().map_err(|e| e.to_string())?;
 
     // Restart chat thread with updated identity if it is running.
-    if let Some(chat_tx) = state.lock().chat_tx.clone() {
-        let login = state.lock().my_login.clone();
-        let active_token = state.lock().token.clone();
+    if let Some(chat_tx) = chat_tx {
         let _ = chat_tx.send(crate::chat::Command::Identity {
             token: active_token,
             login,
@@ -113,16 +121,17 @@ pub fn save_credentials(
 #[tauri::command]
 pub fn clear_credentials(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let _ = config::delete_token();
-    let cfg = {
+    {
         let mut g = state.lock();
-        g.cfg.client_id.clear();
+        let mut next_cfg = g.cfg.clone();
+        next_cfg.client_id.clear();
+        next_cfg.save().map_err(|e| e.to_string())?;
+        g.cfg = next_cfg;
         g.token.clear();
         g.my_login.clear();
         g.my_id.clear();
         g.followed.clear();
-        g.cfg.clone()
-    };
-    cfg.save().map_err(|e| e.to_string())?;
+    }
     state.stop_chat_thread();
     AppState::emit_toast(&app, "Credenciales eliminadas", "info");
     Ok(())
@@ -293,4 +302,44 @@ pub fn get_logs(channel: Option<String>) -> Result<String, String> {
         }
     }
     Ok(parts.join("\n\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_config_keeps_current_client_id_when_incoming_is_empty() {
+        let current = Config {
+            client_id: "existing-client-id".to_string(),
+            embedded_volume: 70,
+            ..Config::default()
+        };
+        let incoming = Config {
+            client_id: String::new(),
+            embedded_volume: 45,
+            quality: "720p60".to_string(),
+            ..Config::default()
+        };
+
+        let merged = merge_config_preserving_credentials(&current, incoming);
+        assert_eq!(merged.client_id, "existing-client-id");
+        assert_eq!(merged.embedded_volume, 45);
+        assert_eq!(merged.quality, "720p60");
+    }
+
+    #[test]
+    fn merge_config_keeps_current_client_id_when_incoming_differs() {
+        let current = Config {
+            client_id: "saved-id".to_string(),
+            ..Config::default()
+        };
+        let incoming = Config {
+            client_id: "stale-id".to_string(),
+            ..Config::default()
+        };
+
+        let merged = merge_config_preserving_credentials(&current, incoming);
+        assert_eq!(merged.client_id, "saved-id");
+    }
 }
